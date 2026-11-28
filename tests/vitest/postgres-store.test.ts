@@ -2,7 +2,8 @@ import { PrismaClient } from '@prisma/client';
 import { describe, expect, it } from 'vitest';
 
 import { createServerApp } from '../../src/server/app.js';
-import { PostgresStore } from '../../src/server/store.js';
+import type { PostRecord, StoreState } from '../../src/server/domain.js';
+import { createEmptyState, PostgresStore } from '../../src/server/store.js';
 import { loadEnv } from '../../src/server/env.js';
 
 const postgresUrl = process.env.CHATTERMOST_POSTGRES_TEST_URL;
@@ -16,8 +17,8 @@ describe('Postgres runtime store', () => {
     await prisma.$executeRawUnsafe(
       'CREATE TABLE IF NOT EXISTS "RuntimeState" ("key" TEXT PRIMARY KEY, "value" JSONB NOT NULL, "update_at" BIGINT NOT NULL)'
     );
-    await prisma.$executeRawUnsafe('DELETE FROM "RuntimeState" WHERE "key" = $1', 'default');
     await prisma.$disconnect();
+    await resetRuntimeState(postgresUrl);
 
     const env = loadEnv({
       enforceFileMode: false,
@@ -96,16 +97,13 @@ describe('Postgres runtime store', () => {
 });
 
 describe('Postgres partial writes', () => {
-  it.runIf(postgresUrl !== undefined)('stores exactly the in-memory state when writes send only the fields they touch', async () => {
+  it.runIf(postgresUrl !== undefined)('stores exactly the in-memory state when writes send only the fields and rows they touch', async () => {
     if (postgresUrl === undefined) throw new Error('CHATTERMOST_POSTGRES_TEST_URL is required');
-    const prisma = new PrismaClient({ datasources: { db: { url: postgresUrl } } });
-    await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS "RuntimeState" ("key" TEXT PRIMARY KEY, "value" JSONB NOT NULL, "update_at" BIGINT NOT NULL)');
-    await prisma.$executeRawUnsafe('DELETE FROM "RuntimeState" WHERE "key" = $1', 'default');
-    await prisma.$disconnect();
+    await resetRuntimeState(postgresUrl);
 
     const store = new PostgresStore(postgresUrl);
     await store.initialize();
-    const stored = async () => JSON.parse(await prismaState(postgresUrl)) as unknown;
+    const stored = async () => storedState(postgresUrl);
     const inMemory = () => JSON.parse(JSON.stringify(store.read((state) => state))) as unknown;
 
     await store.write((state) => {
@@ -120,9 +118,9 @@ describe('Postgres partial writes', () => {
     });
     expect(await stored()).toEqual(inMemory());
 
-    // A missing row is recreated from the whole in-memory document.
+    // A missing core row is recreated from the whole in-memory core document.
     const cleaner = new PrismaClient({ datasources: { db: { url: postgresUrl } } });
-    await cleaner.$executeRawUnsafe('DELETE FROM "RuntimeState" WHERE "key" = $1', 'default');
+    await cleaner.$executeRawUnsafe('DELETE FROM "RuntimeState" WHERE "key" = $1', 'core');
     await cleaner.$disconnect();
     await store.write((state) => {
       state.auditSequence += 1;
@@ -136,13 +134,248 @@ describe('Postgres partial writes', () => {
     expect(reopened.read((state) => state.statuses.map((status) => status.user_id))).toEqual(['u1']);
     await reopened.close();
   });
+
+  it.runIf(postgresUrl !== undefined)('keeps entity rows, their order and edits exactly in step with memory', async () => {
+    if (postgresUrl === undefined) throw new Error('CHATTERMOST_POSTGRES_TEST_URL is required');
+    await resetRuntimeState(postgresUrl);
+    const store = new PostgresStore(postgresUrl, false, { legacyMirrorSeconds: 0 });
+    await store.initialize();
+    const inMemory = () => JSON.parse(JSON.stringify(store.read((state) => state))) as unknown;
+
+    await store.write((state) => {
+      for (let index = 0; index < 5; index += 1) state.posts.push(syntheticPost(index));
+    });
+    await store.write((state) => {
+      const post = state.posts.find((candidate) => candidate.id === syntheticPost(2).id);
+      if (post === undefined) throw new Error('missing post');
+      post.message = 'edited';
+      post.metadata = { ...post.metadata, has_reactions: true };
+      post.fileIds.push('f'.repeat(26));
+      state.reactions.push({ id: 'r'.repeat(26), userId: 'u'.repeat(26), postId: post.id, emojiName: 'smile', createAt: 1 });
+    });
+    // Audit-style prepend and cap.
+    await store.write((state) => {
+      for (let index = 0; index < 3; index += 1) {
+        state.auditSequence += 1;
+        state.auditLogs.unshift({ id: `audit${String(index).padStart(21, '0')}`, exportSequence: state.auditSequence, createAt: index, actorUserId: null, action: 'test', targetId: null, ip: null, metadata: {} });
+        state.auditLogs = state.auditLogs.slice(0, 2);
+      }
+    });
+    await store.write((state) => {
+      state.posts = state.posts.filter((post) => post.id !== syntheticPost(0).id);
+      state.posts.splice(1, 0, syntheticPost(9));
+    });
+    await store.write((state) => {
+      state.posts.sort((left, right) => right.createAt - left.createAt);
+    });
+    // A writer that throws leaves both memory and the database untouched.
+    const before = await storedState(postgresUrl);
+    await expect(store.write((state) => {
+      const post = state.posts[0];
+      if (post !== undefined) post.message = 'never stored';
+      state.posts.push(syntheticPost(50));
+      throw new Error('writer failed');
+    })).rejects.toThrow('writer failed');
+    expect(await storedState(postgresUrl)).toEqual(before);
+    expect(store.read((state) => state.posts.some((post) => post.message === 'never stored'))).toBe(false);
+
+    expect(await storedState(postgresUrl)).toEqual(inMemory());
+    const expected = inMemory();
+    await store.close();
+    const reopened = new PostgresStore(postgresUrl, false, { legacyMirrorSeconds: 0 });
+    await reopened.initialize();
+    expect(JSON.parse(JSON.stringify(reopened.read((state) => state)))).toEqual(expected);
+    await reopened.close();
+  });
 });
 
+describe('Postgres layout migration and rollback to the whole-document layout', () => {
+  it.runIf(postgresUrl !== undefined)('migrates a whole-document state once, keeps it as a mirror and re-migrates after an earlier release wrote it', async () => {
+    if (postgresUrl === undefined) throw new Error('CHATTERMOST_POSTGRES_TEST_URL is required');
+    await resetRuntimeState(postgresUrl);
+    const legacy = { ...createEmptyState(), posts: [syntheticPost(1), syntheticPost(2)], auditSequence: 3 };
+    await writeLegacyDocument(postgresUrl, legacy, 1_000);
+
+    const store = new PostgresStore(postgresUrl, false, { legacyMirrorSeconds: 0 });
+    await store.initialize();
+    expect(store.read((state) => state.posts.map((post) => post.id))).toEqual([syntheticPost(1).id, syntheticPost(2).id]);
+    expect(await entityCount(postgresUrl, 'posts')).toBe(2);
+    // Migration leaves the earlier layout's document exactly as it was.
+    expect((await legacyRow(postgresUrl))?.update_at).toBe('1000');
+
+    await store.write((state) => {
+      state.posts.push(syntheticPost(3));
+    });
+    // Until the mirror runs the document lags; a drained stop brings it up to date.
+    expect((await legacyDocument(postgresUrl)).posts).toHaveLength(2);
+    await store.close();
+    const mirrored = await legacyDocument(postgresUrl);
+    expect(mirrored.posts.map((post) => post.id)).toEqual([1, 2, 3].map((index) => syntheticPost(index).id));
+    expect(JSON.parse(JSON.stringify(mirrored))).toEqual(await storedState(postgresUrl));
+
+    // An earlier release (rolled back to) reads and rewrites only the whole document.
+    const earlier = { ...mirrored, posts: [...mirrored.posts, syntheticPost(4)] };
+    await writeLegacyDocument(postgresUrl, earlier, Date.now() + 1_000);
+
+    const upgradedAgain = new PostgresStore(postgresUrl, false, { legacyMirrorSeconds: 0 });
+    await upgradedAgain.initialize();
+    expect(upgradedAgain.read((state) => state.posts.map((post) => post.id))).toEqual([1, 2, 3, 4].map((index) => syntheticPost(index).id));
+    expect(await entityCount(postgresUrl, 'posts')).toBe(4);
+    await upgradedAgain.close();
+
+    // A start without a new write by an earlier release keeps the rows (no re-migration).
+    const again = new PostgresStore(postgresUrl, false, { legacyMirrorSeconds: 0 });
+    await again.initialize();
+    expect(again.read((state) => state.posts)).toHaveLength(4);
+    await again.close();
+  });
+
+  it.runIf(postgresUrl !== undefined)('rolls an interrupted migration back completely and runs it again', async () => {
+    if (postgresUrl === undefined) throw new Error('CHATTERMOST_POSTGRES_TEST_URL is required');
+    await resetRuntimeState(postgresUrl);
+    const legacy = { ...createEmptyState(), posts: [syntheticPost(1), { ...syntheticPost(2), message: 'x'.repeat(10) }] };
+    await writeLegacyDocument(postgresUrl, legacy, 2_000);
+    // A trigger fails the migration's second insert, inside its transaction.
+    const prisma = new PrismaClient({ datasources: { db: { url: postgresUrl } } });
+    await prisma.$executeRawUnsafe('CREATE OR REPLACE FUNCTION synthetic_fail() RETURNS trigger AS $$ BEGIN IF NEW."collection" = \'posts\' AND NEW."id" = $q$' + syntheticPost(2).id + '$q$ THEN RAISE EXCEPTION \'synthetic migration failure\'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql');
+    await prisma.$executeRawUnsafe('CREATE TRIGGER synthetic_fail BEFORE INSERT ON "RuntimeEntity" FOR EACH ROW EXECUTE FUNCTION synthetic_fail()');
+    try {
+      const failing = new PostgresStore(postgresUrl, false, { legacyMirrorSeconds: 0 });
+      await expect(failing.initialize()).rejects.toThrow();
+      await failing.close().catch(() => undefined);
+      expect(await entityCount(postgresUrl, 'posts')).toBe(0);
+      const keys = await prisma.$queryRawUnsafe<{ key: string }[]>('SELECT "key" FROM "RuntimeState" ORDER BY "key"');
+      expect(keys.map((row) => row.key)).toEqual(['default']);
+    } finally {
+      await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS synthetic_fail ON "RuntimeEntity"');
+      await prisma.$executeRawUnsafe('DROP FUNCTION IF EXISTS synthetic_fail()');
+      await prisma.$disconnect();
+    }
+    const retried = new PostgresStore(postgresUrl, false, { legacyMirrorSeconds: 0 });
+    await retried.initialize();
+    expect(retried.read((state) => state.posts.map((post) => post.id))).toEqual([syntheticPost(1).id, syntheticPost(2).id]);
+    expect(await entityCount(postgresUrl, 'posts')).toBe(2);
+    await retried.close();
+  });
+
+  it.runIf(postgresUrl !== undefined)('reads a not yet migrated database in read-only preflight without writing', async () => {
+    if (postgresUrl === undefined) throw new Error('CHATTERMOST_POSTGRES_TEST_URL is required');
+    await resetRuntimeState(postgresUrl);
+    await writeLegacyDocument(postgresUrl, { ...createEmptyState(), posts: [syntheticPost(7)] }, 3_000);
+    const preflight = new PostgresStore(withReadOnlyTransactions(postgresUrl), true);
+    await preflight.initialize();
+    expect(preflight.read((state) => state.posts.map((post) => post.id))).toEqual([syntheticPost(7).id]);
+    await preflight.close();
+    expect(await entityCount(postgresUrl, 'posts')).toBe(0);
+  });
+});
+
+describe('Postgres write cost with 100,000 posts (load test)', () => {
+  it.runIf(postgresUrl !== undefined)('stores one post per write as one row, independent of the history size', async () => {
+    if (postgresUrl === undefined) throw new Error('CHATTERMOST_POSTGRES_TEST_URL is required');
+    await resetRuntimeState(postgresUrl);
+    await writeLegacyDocument(postgresUrl, { ...createEmptyState(), posts: Array.from({ length: 100_000 }, (_value, index) => syntheticPost(index)) }, 4_000);
+    const store = new PostgresStore(postgresUrl, false, { legacyMirrorSeconds: 0 });
+    const migrationStarted = performance.now();
+    await store.initialize();
+    const migrationMs = performance.now() - migrationStarted;
+    expect(await entityCount(postgresUrl, 'posts')).toBe(100_000);
+
+    const before = { ...store.stats };
+    const durations: number[] = [];
+    for (let index = 0; index < 50; index += 1) {
+      const started = performance.now();
+      await store.write((state) => {
+        state.posts.push(syntheticPost(200_000 + index));
+        // Like a reply: find the root among all posts and bump it.
+        const root = state.posts.find((post) => post.id === syntheticPost(index * 1_000).id);
+        if (root !== undefined) root.replyCount += 1;
+        state.auditSequence += 1;
+      });
+      durations.push(performance.now() - started);
+    }
+    const rows = store.stats.rowsUpserted - before.rowsUpserted;
+    const bytes = store.stats.entityBytes - before.entityBytes + store.stats.coreBytes - before.coreBytes;
+    durations.sort((left, right) => left - right);
+    const median = durations[Math.floor(durations.length / 2)] ?? Infinity;
+    // Two rows per write (the new post and the root) and a few KB, whatever the history holds.
+    expect(rows).toBe(100);
+    expect(bytes / 50).toBeLessThan(8_000);
+    // The whole-document layout sent about 40 MB per write here; generous bound for slow CI hosts.
+    expect(median).toBeLessThan(250);
+    expect(store.read((state) => state.posts.length)).toBe(100_050);
+    expect(migrationMs).toBeLessThan(120_000);
+    await store.close();
+  }, 300_000);
+});
+
+/** Everything stored, in table order, for a byte-for-byte unchanged check. */
 async function prismaState(databaseUrl: string): Promise<string> {
   const prisma = new PrismaClient({ datasources: { db: { url: databaseUrl } } });
-  const rows = await prisma.$queryRawUnsafe<{ value: unknown }[]>('SELECT "value" FROM "RuntimeState" WHERE "key" = $1', 'default');
+  const state = await prisma.$queryRawUnsafe<{ key: string; value: unknown }[]>('SELECT "key", "value", "update_at"::text AS "update_at" FROM "RuntimeState" ORDER BY "key"');
+  const entities = await prisma.$queryRawUnsafe<unknown[]>('SELECT "collection", "id", "ord", "value" FROM "RuntimeEntity" ORDER BY "collection", "id"');
   await prisma.$disconnect();
-  return JSON.stringify(rows[0]?.value);
+  return JSON.stringify({ state, entities });
+}
+
+/** The state the per-entity layout holds (core document plus rows in order). */
+async function storedState(databaseUrl: string): Promise<unknown> {
+  const prisma = new PrismaClient({ datasources: { db: { url: databaseUrl } } });
+  const core = await prisma.$queryRawUnsafe<{ value: Record<string, unknown> }[]>('SELECT "value" FROM "RuntimeState" WHERE "key" = $1', 'core');
+  const rows = await prisma.$queryRawUnsafe<{ collection: string; value: unknown }[]>('SELECT "collection", "value" FROM "RuntimeEntity" ORDER BY "collection", "ord", "id"');
+  await prisma.$disconnect();
+  const state: Record<string, unknown> = { ...core[0]?.value };
+  for (const collection of ['posts', 'postEditHistory', 'reactions', 'files', 'auditLogs', 'supervisionEvents']) {
+    state[collection] = rows.filter((row) => row.collection === collection).map((row) => row.value);
+  }
+  const ordered: Record<string, unknown> = {};
+  for (const key of Object.keys(createEmptyState())) ordered[key] = state[key];
+  return JSON.parse(JSON.stringify(ordered)) as unknown;
+}
+
+async function resetRuntimeState(databaseUrl: string): Promise<void> {
+  const prisma = new PrismaClient({ datasources: { db: { url: databaseUrl } } });
+  await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS "RuntimeState" ("key" TEXT PRIMARY KEY, "value" JSONB NOT NULL, "update_at" BIGINT NOT NULL)');
+  await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS "RuntimeEntity" ("collection" TEXT NOT NULL, "id" TEXT NOT NULL, "ord" DOUBLE PRECISION NOT NULL, "value" JSONB NOT NULL, CONSTRAINT "RuntimeEntity_pkey" PRIMARY KEY ("collection","id"))');
+  await prisma.$executeRawUnsafe('DELETE FROM "RuntimeState"');
+  await prisma.$executeRawUnsafe('DELETE FROM "RuntimeEntity"');
+  await prisma.$disconnect();
+}
+
+/** What an earlier release stores: the whole state as RuntimeState `default`. */
+async function writeLegacyDocument(databaseUrl: string, state: StoreState, updateAt: number): Promise<void> {
+  const prisma = new PrismaClient({ datasources: { db: { url: databaseUrl } } });
+  await prisma.$executeRawUnsafe('INSERT INTO "RuntimeState" ("key", "value", "update_at") VALUES ($1, $2::jsonb, $3) ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", "update_at" = EXCLUDED."update_at"', 'default', JSON.stringify(state), updateAt);
+  await prisma.$disconnect();
+}
+
+async function legacyRow(databaseUrl: string): Promise<{ value: StoreState; update_at: string } | undefined> {
+  const prisma = new PrismaClient({ datasources: { db: { url: databaseUrl } } });
+  const rows = await prisma.$queryRawUnsafe<{ value: StoreState; update_at: string }[]>('SELECT "value", "update_at"::text AS "update_at" FROM "RuntimeState" WHERE "key" = $1', 'default');
+  await prisma.$disconnect();
+  return rows[0];
+}
+
+async function legacyDocument(databaseUrl: string): Promise<StoreState> {
+  const row = await legacyRow(databaseUrl);
+  if (row === undefined) throw new Error('missing default document');
+  return row.value;
+}
+
+async function entityCount(databaseUrl: string, collection: string): Promise<number> {
+  const prisma = new PrismaClient({ datasources: { db: { url: databaseUrl } } });
+  const rows = await prisma.$queryRawUnsafe<{ count: bigint }[]>('SELECT COUNT(*) AS "count" FROM "RuntimeEntity" WHERE "collection" = $1', collection);
+  await prisma.$disconnect();
+  return Number(rows[0]?.count ?? 0);
+}
+
+function syntheticPost(index: number): PostRecord {
+  return {
+    id: `post${String(index).padStart(22, '0')}`, createAt: 1_700_000_000_000 + index, updateAt: 1_700_000_000_000 + index, editAt: 0, deleteAt: 0,
+    isPinned: false, userId: 'u'.repeat(26), channelId: 'c'.repeat(26), rootId: '', originalId: '', message: `synthetic message ${String(index)} with some ordinary chat text`,
+    type: '', props: {}, hashtags: '', fileIds: [], pendingPostId: '', replyCount: 0, lastReplyAt: 0,
+    metadata: { embeds: [], emojis: [], files: [], has_reactions: false, mentions: [] }, lifecycleState: 'approved'
+  };
 }
 
 function withReadOnlyTransactions(databaseUrl: string): string {

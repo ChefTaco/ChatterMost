@@ -248,6 +248,18 @@ model RuntimeState {
   update_at BigInt
 }
 
+/// One element of a collection that grows with history (posts, edit history, reactions, files,
+/// audit and supervision events). `ord` keeps the in-memory order. See docs/development.md.
+model RuntimeEntity {
+  collection String
+  id         String
+  ord        Float
+  value      Json
+
+  @@id([collection, id])
+  @@index([collection, ord])
+}
+
 model FileObject {
   id          String @id
   create_at   BigInt

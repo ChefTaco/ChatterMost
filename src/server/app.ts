@@ -270,7 +270,7 @@ export async function createServerApp(env: AppEnv, options: { storePath?: string
   }
   const sourceStore =
     env.STORE_BACKEND === 'postgres' && options.storePath !== null
-      ? new PostgresStore(env.DATABASE_URL, env.PREFLIGHT_MODE)
+      ? new PostgresStore(env.DATABASE_URL, env.PREFLIGHT_MODE, { legacyMirrorSeconds: env.LEGACY_STATE_MIRROR_SECONDS })
       : new JsonStore(options.storePath === undefined ? resolveDataPath(env.STORE_PATH) : options.storePath, env.PREFLIGHT_MODE);
   const store: StateStore = env.AUTHENTICATED_REHEARSAL ? new AuthenticatedRehearsalStore(sourceStore) : sourceStore;
   await store.initialize();

@@ -7,6 +7,9 @@ import { validatedHiveAdminAccountReceipts } from './hive-admin-accounts.js';
 
 import { createId, nowMs } from '../shared/mattermost.js';
 import type { AuditLogRecord, MetricsRecord, StoreState } from './domain.js';
+import { createDraft, ENTITY_COLLECTIONS, isEntityCollection, markCommitted, type EntityChange, type EntityCollection } from './store-draft.js';
+
+export { createDraft } from './store-draft.js';
 
 type MetricName = keyof MetricsRecord;
 const metricNames = ['httpRequests', 'errors', 'websocketConnections', 'messagesPosted', 'reactionsAdded', 'filesUploaded', 'moderationActions', 'hermesBotMessages'] as const satisfies readonly MetricName[];
@@ -110,6 +113,7 @@ export class JsonStore {
     try {
       const raw = await readFile(this.filePath, 'utf8');
       this.state = hydrateState(JSON.parse(raw) as Partial<StoreState>);
+      markEntities(this.state);
     } catch (error) {
       if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
         if (this.readOnly) throw new Error('Read-only preflight requires an existing JSON store', { cause: error });
@@ -142,8 +146,9 @@ export class JsonStore {
       if (this.persistenceHeld) throw new Error('Runtime persistence is uncertain; no subsequent writes are permitted');
       const current = this.state;
       const baselineMetrics = { ...current.metrics };
-      const { draft, commit } = createDraft(current);
-      const result = writer(draft);
+      const { draft, commit, discard } = createDraft(current);
+      let result: T;
+      try { result = writer(draft); } catch (error) { discard(); throw error; }
       const { next } = commit();
       try { await this.persist(next); } catch (error) { this.persistenceHeld = true; throw error; }
       mergeConcurrentMetricIncrements(next, current.metrics, baselineMetrics);
@@ -183,35 +188,117 @@ export class JsonStore {
 }
 
 type RuntimeStateRow = {
+  key: string;
   value: unknown;
+  update_at: string;
 };
 
+type EntityRow = { collection: string; id: string; ord: number; value: unknown };
+
+/** The marker of the per-entity layout (RuntimeState row `layout`). */
+type LayoutMarker = {
+  layout: 2;
+  /** `update_at` of the `default` document this layout last wrote or migrated from. */
+  legacyUpdateAt: string;
+  migratedAt: number;
+  mirroredAt: number;
+};
+
+const LEGACY_KEY = 'default';
+const CORE_KEY = 'core';
+const LAYOUT_KEY = 'layout';
+const RUNTIME_STATE_DDL = 'CREATE TABLE IF NOT EXISTS "RuntimeState" ("key" TEXT PRIMARY KEY, "value" JSONB NOT NULL, "update_at" BIGINT NOT NULL)';
+// The same table and index as prisma/migrations/202611280000_runtime_entity, so a store created
+// before migrations ran (local development) matches the migrated schema.
+const RUNTIME_ENTITY_DDL = [
+  'CREATE TABLE IF NOT EXISTS "RuntimeEntity" ("collection" TEXT NOT NULL, "id" TEXT NOT NULL, "ord" DOUBLE PRECISION NOT NULL, "value" JSONB NOT NULL, CONSTRAINT "RuntimeEntity_pkey" PRIMARY KEY ("collection","id"))',
+  'CREATE INDEX IF NOT EXISTS "RuntimeEntity_collection_ord_idx" ON "RuntimeEntity"("collection", "ord")'
+];
+const MIGRATION_LOCK = 734258420;
+const UPSERT_BATCH = 500;
+const UPSERT_STATE_SQL = 'INSERT INTO "RuntimeState" ("key", "value", "update_at") VALUES ($1, $2::jsonb, $3) ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", "update_at" = EXCLUDED."update_at"';
+
+/** Row keys and order of one entity collection, as stored. */
+export class EntityIndex {
+  public readonly keyOf = new WeakMap<object, string>();
+  public readonly ord = new Map<string, number>();
+}
+
+export type EntityPlan = { collection: EntityCollection; upserts: { id: string; ord: number; value: object }[]; deletes: string[] };
+
+/** What writes have stored so far; the load test reads it to bound the cost of one write. */
+export type PostgresWriteStats = { writes: number; rowsUpserted: number; rowsDeleted: number; coreBytes: number; entityBytes: number };
+
+export type PostgresStoreOptions = {
+  /** Seconds between mirrors of the whole state into the `default` document; 0 mirrors only at shutdown. */
+  legacyMirrorSeconds?: number;
+};
+
+/**
+ * Postgres persistence with one row per element of the collections that grow with history
+ * (`RuntimeEntity`: posts, edit history, reactions, files, audit and supervision events) and one
+ * small document for everything else (RuntimeState `core`). A write stores only the rows and core
+ * fields it changed, in one transaction.
+ *
+ * Earlier releases read and write the whole state as the RuntimeState `default` document. That
+ * document is kept as a mirror, rewritten at shutdown (a drained stop, which every manager backup,
+ * upgrade and rollback does, leaves it current) and every `legacyMirrorSeconds`, so a rollback to an
+ * earlier release keeps the data written since the upgrade. When an earlier release has written
+ * `default` after the last mirror (it ran after a rollback), the next start migrates from it again;
+ * otherwise the rows are authoritative.
+ */
 export class PostgresStore {
   private state: StoreState = createEmptyState();
   private readonly prisma: PrismaClient;
   private writeQueue: Promise<void> = Promise.resolve();
   private persistenceHeld = false;
-  private wholeDocumentPending = true;
+  private readonly indexes = new Map<EntityCollection, EntityIndex>(ENTITY_COLLECTIONS.map((collection) => [collection, new EntityIndex()]));
+  /** A write happened since the `default` mirror was last rewritten. */
+  private mirrorDirty = false;
+  private mirrorTimer: NodeJS.Timeout | null = null;
+  private lastLegacyUpdateAt = 0;
+  private readonly mirrorSeconds: number;
+  public readonly stats: PostgresWriteStats = { writes: 0, rowsUpserted: 0, rowsDeleted: 0, coreBytes: 0, entityBytes: 0 };
 
-  public constructor(databaseUrl: string, private readonly readOnly = false) {
+  public constructor(databaseUrl: string, private readonly readOnly = false, options: PostgresStoreOptions = {}) {
     this.prisma = new PrismaClient({
       datasources: { db: { url: databaseUrl } }
     });
+    this.mirrorSeconds = options.legacyMirrorSeconds ?? 300;
   }
 
   public async initialize(): Promise<void> {
     if (!this.readOnly) {
-      await this.prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS "RuntimeState" ("key" TEXT PRIMARY KEY, "value" JSONB NOT NULL, "update_at" BIGINT NOT NULL)');
+      await this.prisma.$executeRawUnsafe(RUNTIME_STATE_DDL);
+      for (const statement of RUNTIME_ENTITY_DDL) await this.prisma.$executeRawUnsafe(statement);
     }
-    const rows = await this.prisma.$queryRawUnsafe<RuntimeStateRow[]>('SELECT "value" FROM "RuntimeState" WHERE "key" = $1 LIMIT 1', 'default');
-    const row = rows[0];
-    if (row === undefined) {
+    const rows = await this.prisma.$queryRawUnsafe<RuntimeStateRow[]>(
+      'SELECT "key", "value", "update_at"::text AS "update_at" FROM "RuntimeState" WHERE "key" IN ($1, $2, $3)', LEGACY_KEY, CORE_KEY, LAYOUT_KEY
+    );
+    const legacy = rows.find((row) => row.key === LEGACY_KEY);
+    const core = rows.find((row) => row.key === CORE_KEY);
+    const marker = parseMarker(rows.find((row) => row.key === LAYOUT_KEY)?.value);
+    if (legacy !== undefined) this.lastLegacyUpdateAt = Number(legacy.update_at);
+    if (marker !== null && core !== undefined && (legacy === undefined || legacy.update_at === marker.legacyUpdateAt)) {
+      this.state = await this.loadEntityLayout(core.value as Partial<StoreState>);
+      this.mirrorDirty = legacy === undefined;
+    } else if (legacy === undefined) {
       if (this.readOnly) throw new Error('Read-only preflight requires an existing RuntimeState row');
+      if (core !== undefined) throw new Error('RuntimeState has a core document but no layout marker; preserve the database and inspect it before starting');
       this.state = createEmptyState();
-      await this.persist();
-      return;
+      await this.migrate(this.state, null);
+    } else {
+      // Not migrated yet, or an earlier release wrote `default` after the last mirror: it is authoritative.
+      this.state = hydrateState(legacy.value as Partial<StoreState>);
+      if (this.readOnly) this.register(this.state);
+      else await this.migrate(this.state, legacy.update_at);
     }
-    this.state = hydrateState(row.value as Partial<StoreState>);
+    if (!this.readOnly && this.mirrorSeconds > 0) {
+      this.mirrorTimer = setInterval(() => {
+        if (this.mirrorDirty && !this.persistenceHeld) void this.enqueueMirror().catch(() => undefined);
+      }, this.mirrorSeconds * 1000);
+      this.mirrorTimer.unref();
+    }
   }
 
   public read<T>(reader: (state: Readonly<StoreState>) => T): T {
@@ -235,20 +322,21 @@ export class PostgresStore {
       if (this.persistenceHeld) throw new Error('Runtime persistence is uncertain; no subsequent writes are permitted');
       const current = this.state;
       const baselineMetrics = { ...current.metrics };
-      const { draft, commit } = createDraft(current);
-      const result = writer(draft);
-      const { next, touched } = commit();
+      const { draft, commit, discard } = createDraft(current);
+      let result: T;
+      try { result = writer(draft); } catch (error) { discard(); throw error; }
+      const committed = commit();
+      const plans = [...committed.entities].map(([collection, change]) => planEntityChange(collection, this.index(collection), change));
       try {
-        // The first write stores the whole hydrated document; later writes send only what changed.
-        if (this.wholeDocumentPending) await this.persist(next);
-        else await this.persistFields(next, touched);
-        this.wholeDocumentPending = false;
+        await this.persistWrite(committed.next, committed.touched, plans);
       } catch (error) {
         this.persistenceHeld = true;
         throw error;
       }
-      mergeConcurrentMetricIncrements(next, current.metrics, baselineMetrics);
-      this.state = next;
+      for (const plan of plans) applyPlan(this.index(plan.collection), plan);
+      this.mirrorDirty = true;
+      mergeConcurrentMetricIncrements(committed.next, current.metrics, baselineMetrics);
+      this.state = committed.next;
       return result;
     });
     this.writeQueue = operation.then(
@@ -258,65 +346,313 @@ export class PostgresStore {
     return operation;
   }
 
-  public async close(): Promise<void> {
-    await this.writeQueue;
-    if (!this.readOnly && !this.persistenceHeld) await this.persist(this.state);
-    await this.prisma.$disconnect();
+  /** Rewrites the `default` document (the layout earlier releases read) from the current state. */
+  public async mirrorLegacyDocument(): Promise<void> {
+    if (this.readOnly) throw new Error('Writes are disabled in preflight mode');
+    await this.enqueueMirror();
   }
 
-  private async persist(state: StoreState = this.state): Promise<void> {
-    await this.prisma.$executeRawUnsafe('INSERT INTO "RuntimeState" ("key", "value", "update_at") VALUES ($1, $2::jsonb, $3) ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", "update_at" = EXCLUDED."update_at"', 'default', JSON.stringify(state), nowMs());
+  public async close(): Promise<void> {
+    if (this.mirrorTimer !== null) clearInterval(this.mirrorTimer);
+    this.mirrorTimer = null;
+    await this.writeQueue;
+    try {
+      if (!this.readOnly && !this.persistenceHeld && this.mirrorDirty) await this.mirror();
+    } finally {
+      await this.prisma.$disconnect();
+    }
+  }
+
+  private index(collection: EntityCollection): EntityIndex {
+    const index = this.indexes.get(collection);
+    if (index === undefined) throw new Error(`Unknown entity collection ${collection}`);
+    return index;
+  }
+
+  private enqueueMirror(): Promise<void> {
+    const operation = this.writeQueue.then(async () => {
+      if (this.persistenceHeld) throw new Error('Runtime persistence is uncertain; no subsequent writes are permitted');
+      if (this.mirrorDirty) await this.mirror();
+    });
+    this.writeQueue = operation.then(
+      () => undefined,
+      () => undefined
+    );
+    return operation;
+  }
+
+  private async mirror(): Promise<void> {
+    // Strictly newer than anything stored, so a later write by an earlier release always differs.
+    const updateAt = Math.max(nowMs(), this.lastLegacyUpdateAt + 1);
+    const document = JSON.stringify(this.state);
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(UPSERT_STATE_SQL, LEGACY_KEY, document, updateAt);
+      await tx.$executeRawUnsafe(
+        'UPDATE "RuntimeState" SET "value" = "value" || $2::jsonb, "update_at" = $3 WHERE "key" = $1',
+        LAYOUT_KEY, JSON.stringify({ legacyUpdateAt: String(updateAt), mirroredAt: updateAt }), updateAt
+      );
+    }, { timeout: 600_000, maxWait: 30_000 });
+    this.lastLegacyUpdateAt = updateAt;
+    this.mirrorDirty = false;
   }
 
   /**
-   * Replaces only the named top-level fields of the stored document, in one statement, so the
-   * row is never left half-written. Falls back to a whole-document write if the row is missing.
+   * Moves a whole-document state into the per-entity layout in one transaction: every row is
+   * replaced and the core document and layout marker are written with them, so an interrupted
+   * migration leaves nothing behind and runs again at the next start. The `default` document is
+   * left as it was (the marker names its `update_at`), so an earlier release started on this
+   * database instead still reads the same data.
    */
-  private async persistFields(state: StoreState, fields: ReadonlySet<keyof StoreState>): Promise<void> {
-    const patch: Partial<Record<keyof StoreState, unknown>> = {};
-    for (const field of fields) patch[field] = state[field];
-    const updated = await this.prisma.$executeRawUnsafe('UPDATE "RuntimeState" SET "value" = "value" || $2::jsonb, "update_at" = $3 WHERE "key" = $1', 'default', JSON.stringify(patch), nowMs());
-    if (updated !== 1) await this.persist(state);
+  private async migrate(state: StoreState, legacyUpdateAt: string | null): Promise<void> {
+    const plans: EntityPlan[] = ENTITY_COLLECTIONS.map((collection) => {
+      const used = new Set<string>();
+      return { collection, upserts: state[collection].map((element, position) => ({ id: uniqueKey(element, used, position), ord: position, value: element })), deletes: [] };
+    });
+    const now = nowMs();
+    const updateAt = legacyUpdateAt === null ? Math.max(now, this.lastLegacyUpdateAt + 1) : null;
+    const marker: LayoutMarker = { layout: 2, legacyUpdateAt: legacyUpdateAt ?? String(updateAt), migratedAt: now, mirroredAt: updateAt ?? 0 };
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(${String(MIGRATION_LOCK)})`);
+      await tx.$executeRawUnsafe('DELETE FROM "RuntimeEntity"');
+      for (const plan of plans) await upsertRows(tx, plan.collection, plan.upserts);
+      await tx.$executeRawUnsafe(UPSERT_STATE_SQL, CORE_KEY, JSON.stringify(coreDocument(state)), now);
+      if (updateAt !== null) await tx.$executeRawUnsafe(UPSERT_STATE_SQL, LEGACY_KEY, JSON.stringify(state), updateAt);
+      await tx.$executeRawUnsafe(UPSERT_STATE_SQL, LAYOUT_KEY, JSON.stringify(marker), now);
+    }, { timeout: 600_000, maxWait: 30_000 });
+    if (updateAt !== null) this.lastLegacyUpdateAt = updateAt;
+    for (const plan of plans) applyPlan(this.index(plan.collection), plan);
+    markEntities(state);
+    this.mirrorDirty = false;
+  }
+
+  private async loadEntityLayout(core: Partial<StoreState>): Promise<StoreState> {
+    const rows = await this.prisma.$queryRawUnsafe<EntityRow[]>('SELECT "collection", "id", "ord", "value" FROM "RuntimeEntity" ORDER BY "collection", "ord", "id"');
+    const collections = new Map<EntityCollection, EntityRow[]>(ENTITY_COLLECTIONS.map((collection) => [collection, []]));
+    for (const row of rows) {
+      const list = isEntityCollection(row.collection) ? collections.get(row.collection) : undefined;
+      if (list === undefined) throw new Error(`RuntimeEntity holds an unknown collection ${row.collection}; preserve the database and inspect it before starting`);
+      list.push(row);
+    }
+    const document: Record<string, unknown> = { ...core };
+    for (const [collection, list] of collections) document[collection] = list.map((row) => row.value);
+    const state = hydrateState(document as Partial<StoreState>);
+    for (const [collection, list] of collections) {
+      const index = this.index(collection);
+      // hydrateState may replace elements (audit sequence repair): index the elements the state holds.
+      state[collection].forEach((element, position) => {
+        const row = list[position];
+        if (row === undefined) return;
+        index.keyOf.set(element, row.id);
+        index.ord.set(row.id, row.ord);
+      });
+    }
+    markEntities(state);
+    return state;
+  }
+
+  /** Indexes a state that is not stored in this layout yet (read-only preflight). */
+  private register(state: StoreState): void {
+    for (const collection of ENTITY_COLLECTIONS) {
+      const index = this.index(collection);
+      const used = new Set<string>();
+      state[collection].forEach((element, position) => {
+        const id = uniqueKey(element, used, position);
+        index.keyOf.set(element, id);
+        index.ord.set(id, position);
+      });
+    }
+    markEntities(state);
+  }
+
+  private async persistWrite(state: StoreState, touched: ReadonlySet<keyof StoreState>, plans: EntityPlan[]): Promise<void> {
+    const patch: Record<string, unknown> = {};
+    for (const field of touched) if (!isEntityCollection(field)) patch[field] = state[field];
+    const corePatch = Object.keys(patch).length > 0 ? JSON.stringify(patch) : null;
+    let entityBytes = 0;
+    await this.prisma.$transaction(async (tx) => {
+      if (corePatch !== null) {
+        const updated = await tx.$executeRawUnsafe('UPDATE "RuntimeState" SET "value" = "value" || $2::jsonb, "update_at" = $3 WHERE "key" = $1', CORE_KEY, corePatch, nowMs());
+        if (updated !== 1) await tx.$executeRawUnsafe(UPSERT_STATE_SQL, CORE_KEY, JSON.stringify(coreDocument(state)), nowMs());
+      }
+      for (const plan of plans) {
+        if (plan.deletes.length > 0) {
+          await tx.$executeRawUnsafe('DELETE FROM "RuntimeEntity" WHERE "collection" = $1 AND "id" = ANY($2::text[])', plan.collection, plan.deletes);
+        }
+        entityBytes += await upsertRows(tx, plan.collection, plan.upserts);
+      }
+    }, { timeout: 120_000, maxWait: 30_000 });
+    this.stats.writes += 1;
+    this.stats.coreBytes += corePatch?.length ?? 0;
+    this.stats.entityBytes += entityBytes;
+    for (const plan of plans) {
+      this.stats.rowsUpserted += plan.upserts.length;
+      this.stats.rowsDeleted += plan.deletes.length;
+    }
   }
 }
 
-/**
- * A copy-on-write draft of `current` for one write. Each top-level field is cloned the first time
- * the writer reads or assigns it, so a write that touches a few collections no longer copies the
- * whole state, and the original is never mutated. `commit` returns the next state (untouched fields
- * shared with `current`) and the fields the writer touched, which are all that need persisting.
- * Metrics are always copied up front: concurrent increments are merged into them after the write.
- */
-export function createDraft(current: StoreState): { draft: StoreState; commit: () => { next: StoreState; touched: ReadonlySet<keyof StoreState> } } {
-  const touched = new Set<keyof StoreState>(['metrics']);
-  const values = new Map<keyof StoreState, unknown>([['metrics', { ...current.metrics }]]);
-  const draft = {} as StoreState;
-  for (const field of Object.keys(current) as (keyof StoreState)[]) {
-    Object.defineProperty(draft, field, {
-      enumerable: true,
-      configurable: false,
-      get: () => {
-        if (!values.has(field)) {
-          values.set(field, structuredClone(current[field]));
-          touched.add(field);
-        }
-        return values.get(field);
-      },
-      set: (value: unknown) => {
-        values.set(field, value);
-        touched.add(field);
-      }
-    });
+type RawExecutor = { $executeRawUnsafe: (query: string, ...values: unknown[]) => Promise<number> };
+
+/** Upserts rows in bounded batches; returns the JSON bytes sent. */
+async function upsertRows(tx: RawExecutor, collection: string, rows: readonly { id: string; ord: number; value: object }[]): Promise<number> {
+  let bytes = 0;
+  for (let start = 0; start < rows.length; start += UPSERT_BATCH) {
+    const batch = JSON.stringify(rows.slice(start, start + UPSERT_BATCH));
+    bytes += batch.length;
+    await tx.$executeRawUnsafe(
+      'INSERT INTO "RuntimeEntity" ("collection", "id", "ord", "value") SELECT $1, x."id", x."ord", x."value" FROM jsonb_to_recordset($2::jsonb) AS x("id" TEXT, "ord" DOUBLE PRECISION, "value" JSONB) ON CONFLICT ("collection", "id") DO UPDATE SET "ord" = EXCLUDED."ord", "value" = EXCLUDED."value"',
+      collection, batch
+    );
   }
-  Object.preventExtensions(draft);
-  return {
-    draft,
-    commit: () => {
-      const next = { ...current };
-      for (const [field, value] of values) (next as Record<keyof StoreState, unknown>)[field] = value;
-      return { next, touched };
+  return bytes;
+}
+
+function parseMarker(value: unknown): LayoutMarker | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const marker = value as Partial<LayoutMarker>;
+  return marker.layout === 2 && typeof marker.legacyUpdateAt === 'string' ? (marker as LayoutMarker) : null;
+}
+
+/** The state without its entity collections (RuntimeState `core`). */
+function coreDocument(state: StoreState): Record<string, unknown> {
+  const document: Record<string, unknown> = {};
+  for (const [field, value] of Object.entries(state)) if (!isEntityCollection(field)) document[field] = value;
+  return document;
+}
+
+function markEntities(state: StoreState): void {
+  for (const collection of ENTITY_COLLECTIONS) markCommitted(state[collection]);
+}
+
+/** The element's own ID as its row key, unless it has none or an earlier element already uses it. */
+function uniqueKey(element: object, used: Set<string>, position: number): string {
+  const id = (element as { id?: unknown }).id;
+  const base = typeof id === 'string' && id !== '' ? id : '';
+  let key = base === '' ? `~${String(position)}` : base;
+  for (let attempt = 0; used.has(key); attempt += 1) key = `${base}~${String(position)}~${String(attempt)}`;
+  used.add(key);
+  return key;
+}
+
+function newKey(value: object, index: EntityIndex, used: Set<string>): string {
+  const id = (value as { id?: unknown }).id;
+  const base = typeof id === 'string' && id !== '' ? id : '';
+  let key = base === '' ? `~${randomUUID()}` : base;
+  while (index.ord.has(key) || used.has(key)) key = `${base}~${randomUUID()}`;
+  used.add(key);
+  return key;
+}
+
+/** Which rows a committed entity change upserts and deletes, with their order keys. */
+export function planEntityChange(collection: EntityCollection, index: EntityIndex, change: EntityChange): EntityPlan {
+  return (change.shape === 'general' ? null : planInPlace(collection, index, change)) ?? planGeneral(collection, index, change);
+}
+
+/** Changed elements kept in place and new ones appended: no scan of the collection. */
+function planInPlace(collection: EntityCollection, index: EntityIndex, change: EntityChange): EntityPlan | null {
+  const upserts: EntityPlan['upserts'] = [];
+  for (const [value, origin] of change.changed) {
+    if (origin === null || !index.keyOf.has(origin)) continue; // new elements: below
+    const key = index.keyOf.get(origin);
+    const ord = key === undefined ? undefined : index.ord.get(key);
+    if (key === undefined || ord === undefined) return null;
+    upserts.push({ id: key, ord, value });
+  }
+  const last = change.base.at(-1);
+  const lastKey = last === undefined ? undefined : index.keyOf.get(last);
+  let ord = last === undefined ? 0 : lastKey === undefined ? undefined : index.ord.get(lastKey);
+  if (ord === undefined) return null;
+  const used = new Set<string>();
+  for (let position = change.base.length; position < change.next.length; position += 1) {
+    const value = change.next[position];
+    if (value === undefined) return null;
+    const origin = change.changed.get(value);
+    if (origin === undefined || (origin !== null && index.keyOf.has(origin))) return null; // an element that is stored already
+    ord += 1;
+    upserts.push({ id: newKey(value, index, used), ord, value });
+  }
+  if (upserts.length !== change.changed.size) return null;
+  return { collection, upserts, deletes: [] };
+}
+
+function planGeneral(collection: EntityCollection, index: EntityIndex, change: EntityChange): EntityPlan {
+  const keys: string[] = [];
+  const stored: (number | undefined)[] = [];
+  const seen = new Set<string>();
+  const fresh = new Set<string>();
+  for (const value of change.next) {
+    const origin = change.changed.get(value);
+    let key = index.keyOf.get(value) ?? (origin === null || origin === undefined ? undefined : index.keyOf.get(origin));
+    if (key !== undefined && (seen.has(key) || !index.ord.has(key))) key = undefined;
+    const ord = key === undefined ? undefined : index.ord.get(key);
+    key ??= newKey(value, index, fresh);
+    seen.add(key);
+    keys.push(key);
+    stored.push(ord);
+  }
+  const deletes: string[] = [];
+  for (const element of change.base) {
+    const key = index.keyOf.get(element);
+    if (key !== undefined && !seen.has(key)) deletes.push(key);
+  }
+  const ords = assignOrds(stored);
+  const upserts: EntityPlan['upserts'] = [];
+  change.next.forEach((value, position) => {
+    const ord = ords.values[position];
+    const key = keys[position];
+    if (ord === undefined || key === undefined) throw new Error('Entity plan lost a position');
+    if (ords.renumbered || stored[position] !== ord || change.changed.has(value)) upserts.push({ id: key, ord, value });
+  });
+  return { collection, upserts, deletes };
+}
+
+/**
+ * Order keys for each position, given the stored key of each kept element (undefined for a new
+ * one). Stored keys are kept while they ascend and new elements fit between their neighbours;
+ * otherwise (reordering, or a gap too narrow to split) every position is renumbered.
+ */
+export function assignOrds(stored: readonly (number | undefined)[]): { values: number[]; renumbered: boolean } {
+  const renumber = { values: stored.map((_ord, position) => position), renumbered: true };
+  let previous = -Infinity;
+  for (const ord of stored) {
+    if (ord === undefined) continue;
+    if (!(ord > previous)) return renumber;
+    previous = ord;
+  }
+  const values = new Array<number>(stored.length);
+  let low: number | undefined;
+  let position = 0;
+  while (position < stored.length) {
+    const ord = stored[position];
+    if (ord !== undefined) {
+      values[position] = ord;
+      low = ord;
+      position += 1;
+      continue;
     }
-  };
+    let end = position;
+    while (end < stored.length && stored[end] === undefined) end += 1;
+    const high = stored[end];
+    const count = end - position;
+    if (low !== undefined && high !== undefined && (high - low) / (count + 1) <= Math.max(1, Math.abs(low), Math.abs(high)) * 1e-9) return renumber;
+    for (let offset = 0; offset < count; offset += 1) {
+      values[position + offset] =
+        low === undefined && high === undefined ? offset
+          : low === undefined ? (high ?? 0) - (count - offset)
+            : high === undefined ? low + offset + 1
+              : low + ((high - low) * (offset + 1)) / (count + 1);
+    }
+    position = end;
+  }
+  return { values, renumbered: false };
+}
+
+function applyPlan(index: EntityIndex, plan: EntityPlan): void {
+  for (const key of plan.deletes) index.ord.delete(key);
+  for (const row of plan.upserts) {
+    index.ord.set(row.id, row.ord);
+    index.keyOf.set(row.value, row.id);
+  }
 }
 
 /** Fills collections that older persisted documents lack; both stores read the same document shape. */

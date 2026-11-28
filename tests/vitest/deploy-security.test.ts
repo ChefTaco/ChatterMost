@@ -309,7 +309,7 @@ describe('deployment secret controls', () => {
     expect(parsed.migration_set_digest).toMatch(/^[a-f0-9]{64}$/u);
     expect(parsed.schema_lineage_algorithm).toBe('sha256-chain-v1');
     expect(parsed.schema_lineage_digest).toMatch(/^[a-f0-9]{64}$/u);
-    expect(parsed.schema_lineage_depth).toBe(2);
+    expect(parsed.schema_lineage_depth).toBe(3);
 
     const activation = await readFile('scripts/activate-release.sh', 'utf8');
     expect(activation).toContain('rollback-compatible');
