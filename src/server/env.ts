@@ -71,6 +71,8 @@ const EnvSchema = z.object({
   ORPHAN_UPLOAD_GRACE_HOURS: z.coerce.number().int().min(0).max(87_600).default(168),
   // Deleted posts keep their text for moderation review until this many days after deletion (0 keeps it).
   DELETED_POST_PURGE_DAYS: z.coerce.number().int().min(0).max(36_500).default(0),
+  // Postgres: seconds between rewrites of the whole-state document earlier releases read (0: only at shutdown).
+  LEGACY_STATE_MIRROR_SECONDS: z.coerce.number().int().min(0).max(86_400).default(300),
   ENABLE_REDIS_FANOUT: Boolish.default(false),
   ENABLE_DISTRIBUTED_RATE_LIMIT: Boolish.default(false),
   REDIS_URL: z.string().min(1).default('redis://127.0.0.1:6379'),

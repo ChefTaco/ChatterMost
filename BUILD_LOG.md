@@ -1,5 +1,13 @@
 # ChatterMost Build Log
 
+- Postgres stores posts, edit history, reactions, files, audit and supervision
+  events as one `RuntimeEntity` row per element (new expansion-only migration) and
+  the rest as the `RuntimeState` document `core`; drafts copy only the elements a
+  write changes. The first start migrates the whole-state `default` document in
+  one transaction and keeps it as a mirror (rewritten at shutdown and every
+  `LEGACY_STATE_MIRROR_SECONDS`) so rollback to 0.9.0-0.11.0 keeps working; a start
+  after an earlier release wrote it migrates again. A 100,000-post Postgres load
+  test bounds the rows, bytes and median duration of a post write.
 - Setting a channel `retention_days` (patch API or Policy form) requires a
   system admin and writes `channel.retention_changed` with old and new values.
   Retention purges threads as a unit by their newest post and broadcasts

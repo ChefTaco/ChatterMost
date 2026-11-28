@@ -42,6 +42,25 @@ Hermes instructions live in the [client guide](clients.md),
   (`GET /api/v4/config/client`, also in the browser contract) now sends
   `ChannelReadState: "mentions-v1"`; the UI shows badges only when it is present,
   so it shows none against an earlier server.
+- **History in per-entity rows (Postgres).** Posts, edit history, reactions, file
+  records, audit and supervision events move from the single `RuntimeState`
+  document into one `RuntimeEntity` row each (expansion-only migration
+  `202611280000_runtime_entity`; `schema_generation` stays 1). Writes copy and store
+  only the elements and fields they change, in one transaction: with 100,000 posts
+  a post write stores two rows and about 1 KB instead of the whole history (a CI
+  load test bounds rows, bytes and median duration). The first start migrates in
+  one transaction and keeps the `default` document as a mirror, rewritten at clean
+  shutdown and every `LEGACY_STATE_MIRROR_SECONDS` (default 300), so `rollback` to
+  0.9.0-0.11.0 keeps the messages written since the upgrade. A start after an
+  earlier release wrote `default` migrates from it again. See the
+  [upgrade notes](upgrading.md#unreleased-history-moves-into-per-entity-rows).
+  The lifecycle proof for the next release must exercise this path (migration,
+  rollback with post-upgrade writes, re-upgrade, restore) on both architectures.
+- **Manager: `start` after a rollback.** When the recorded schema is newer than the
+  selected release's own (a rollback across a release that added a migration), `start`
+  validates it with the newest verified validator instead of running the selected
+  release's migrator, which refuses a lineage it does not know. The lifecycle proof
+  gains `start_after_rollback`.
 
 ## Changes in 0.11.0
 

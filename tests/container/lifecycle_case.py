@@ -113,6 +113,12 @@ try:
     module['switch_release'](root, baseline, rollback=True)
     assert module['read_state'](root)['current'] == baseline
     smoke()
+    # A stopped application starts again on the rolled-back release, although its own migrator
+    # does not know migrations the newer release applied (the manager validates them instead).
+    actual_compose(root, 'stop', 'app')
+    module['start'](root)
+    assert module['read_state'](root)['current'] == baseline
+    smoke()
     module['switch_release'](root, version)
     smoke()
     # Prove point-in-time recovery: remove a retained post through the API and
@@ -261,8 +267,8 @@ try:
     final_release = module['metadata'](root / 'releases' / version)
     report = Path(os.environ.get('CHATTERMOST_LIFECYCLE_REPORT', 'output/container-lifecycle-proof.json'))
     report.parent.mkdir(parents=True, exist_ok=True)
-    report.write_text(json.dumps({'baseline': baseline, 'version': version, 'architecture': os.uname().machine, 'execution': 'native', 'candidate_app_digest': app_digest, 'candidate_migrator_digest': migrator_digest, 'app_image': final_release['app_image'], 'migrator_image': final_release['migrator_image'], 'public_archive_cli': not bool(app_digest), 'image_source': 'local' if local else 'registry', 'browser_login_and_websocket': os.environ.get('CHATTERMOST_LIFECYCLE_BROWSER') == 'true', 'passed': ['upgrade', 'backup_restore', 'compatible_rollback', 'migration_failure', 'health_failure_recovery', 'incompatible_generation_refusal', 'accounts_bot_tokens_messages_attachments_profiles_preserved', 'secrets_unchanged', 'baseline_backup_cli', 'baseline_backup_restore', 'post_upgrade_writes_preserved']}, indent=2) + '\n')
-    print('Lifecycle proof passed: published baseline upgrade, backup/restore, compatible rollback, migration failure, health failure recovery and incompatible-generation refusal')
+    report.write_text(json.dumps({'baseline': baseline, 'version': version, 'architecture': os.uname().machine, 'execution': 'native', 'candidate_app_digest': app_digest, 'candidate_migrator_digest': migrator_digest, 'app_image': final_release['app_image'], 'migrator_image': final_release['migrator_image'], 'public_archive_cli': not bool(app_digest), 'image_source': 'local' if local else 'registry', 'browser_login_and_websocket': os.environ.get('CHATTERMOST_LIFECYCLE_BROWSER') == 'true', 'passed': ['upgrade', 'backup_restore', 'compatible_rollback', 'start_after_rollback', 'migration_failure', 'health_failure_recovery', 'incompatible_generation_refusal', 'accounts_bot_tokens_messages_attachments_profiles_preserved', 'secrets_unchanged', 'baseline_backup_cli', 'baseline_backup_restore', 'post_upgrade_writes_preserved']}, indent=2) + '\n')
+    print('Lifecycle proof passed: published baseline upgrade, backup/restore, compatible rollback, start after rollback, migration failure, health failure recovery and incompatible-generation refusal')
 except Exception:
     if (root / 'diagnostics.log').exists():
         diagnostics = (root / 'diagnostics.log').read_text()

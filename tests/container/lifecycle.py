@@ -28,7 +28,7 @@ STEPPING_STONES = ('0.3.2', '0.8.0', '0.9.0')
 MAX_SOURCES_AFTER_STONE = 4
 VERSION = re.compile(r'^0\.(?:[2-9]|[1-9][0-9]+)\.[0-9]+$')
 REQUIRED_PROOFS = {
-    'upgrade', 'backup_restore', 'compatible_rollback', 'migration_failure',
+    'upgrade', 'backup_restore', 'compatible_rollback', 'start_after_rollback', 'migration_failure',
     'health_failure_recovery', 'incompatible_generation_refusal',
     'accounts_bot_tokens_messages_attachments_profiles_preserved',
     'secrets_unchanged', 'baseline_backup_cli', 'baseline_backup_restore',

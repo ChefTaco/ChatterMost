@@ -41,10 +41,13 @@ or deployment. Released images and bundles are immutable.
   wire mapping. `src/shared/mattermost.ts` holds API types, IDs and errors.
 - `src/web/assets.ts` serves native HTML/CSS/JS. `tests/vitest/` and
   `tests/playwright/` cover API/runtime and browser behavior. `BUILD_LOG.md` tracks sessions.
-- Local tests use JSON or in-memory stores. Production uses `STORE_BACKEND=postgres`
-  and stores the entire `StoreState` in `RuntimeState`; writes persist only the
-  top-level fields they touch ([storage scaling](docs/development.md#storage-scaling)). Normalized Prisma tables
-  are compatibility/migration artifacts. Write records through the service layer.
+- Local tests use JSON or in-memory stores. Production uses `STORE_BACKEND=postgres`:
+  history collections live as one `RuntimeEntity` row per element, the rest in the
+  `RuntimeState` row `core`, and `RuntimeState.default` is a whole-state mirror for
+  rollback to earlier releases; a write persists only the rows and fields it changed
+  ([storage scaling](docs/development.md#storage-scaling)). Never edit `default` by hand while
+  the app runs. Normalized Prisma tables are compatibility/migration artifacts. Write
+  records through the service layer.
 - Use the patched Node version from `.nvmrc` for source and the Dockerfile pin for
   containers. Use `npm run dev` locally. The production entry point is
   `node dist/src/server/index.js`. Startup rejects group/world-readable `.env` files.

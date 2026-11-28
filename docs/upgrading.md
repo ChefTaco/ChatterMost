@@ -45,6 +45,66 @@ runner enforces this and exercises every declared source on each native
 architecture. This coverage requirement does not publish a future version or
 change an immutable published manifest.
 
+## Unreleased: history moves into per-entity rows
+
+The next release after 0.11.0 stores posts, edit history, reactions, file records,
+audit and supervision events as one `RuntimeEntity` row each instead of inside the
+single `RuntimeState` document, so a write no longer copies and sends the whole
+history ([storage scaling](development.md#storage-scaling)). Its migration only adds
+that table and an index; `schema_generation` stays 1, so the manager's `rollback`
+to 0.9.0, 0.10.0 or 0.11.0 stays permitted. This section is written ahead of that
+release; use the target's own notes and `upgrade_from` once it is published.
+
+**What happens at the upgrade.** The manager applies the migration as usual. At
+its first start the new application copies the history out of the `default`
+document into rows, in one transaction, before it reports ready; the `default`
+document itself is not changed. Startup takes longer on a large installation
+(about 10 seconds for 100,000 posts on a CI runner). If that start is
+interrupted, nothing is kept and the next start migrates again.
+
+Before upgrading, in addition to the [container procedure](#container-upgrade-procedure):
+
+1. Take the backup with the target's manager and keep it off-host, as always.
+2. Check free disk: the database grows by about the size of its current state
+   (rows plus the unchanged `default` document), so keep at least twice the size
+   of the backup's `database.dump`, plus the usual backup space, free.
+
+After upgrading, verify as usual (`status`, sign-in, retained messages and files,
+a new post and its WebSocket `posted` event). The new release rewrites `default`
+as a mirror of the whole state at every clean shutdown and every
+`LEGACY_STATE_MIRROR_SECONDS` (default 300) while there are writes; leave the
+setting at its default unless the periodic rewrite costs too much on a very large
+installation. Never edit `default` by hand while the application runs.
+
+**Rollback.** `rollback` drains the application first, which writes the mirror, so
+the earlier release starts on a `default` document that includes everything
+written since the upgrade. If the application had not stopped cleanly (it crashed
+or was killed), the drain finds a non-zero exit, the rollback stops and the manager
+restarts the new release instead, reporting `Release activation failed; the prior
+application image was restored after schema checks. The database was not
+restored.` The new release then serves the authoritative rows and rewrites the
+mirror at its next clean stop, so run `rollback` again once `status` shows it
+ready; nothing needs forcing. Whatever the earlier release writes is picked up by
+the next upgrade: the new release sees that `default` changed after its last
+mirror and migrates from it again.
+
+After a rollback, `start` (for example after a host reboot or a `backup` that left
+the application stopped) works on the earlier release too: the earlier release's
+migrator does not know the newer migration and would refuse the database, so the
+manager installed by the upgrade, which stays in place after a rollback, validates
+the recorded schema with the newest verified validator instead and starts the
+selected release if it is compatible.
+
+**Restore.** A backup taken by the new release holds the rows, the `core` and
+`layout` rows and the mirrored `default` document, consistent because backups
+drain the application; restoring it selects the new release. Restoring a backup
+taken before the upgrade selects the earlier release and its own document, as
+before.
+
+The `default` mirror stays (and with it the extra storage) while the supported
+rollback targets still read it; a later release that no longer lists 0.11.0 or
+earlier as a rollback target can stop writing it.
+
 ## Upgrading to 0.11.0 refuses an empty `TRUSTED_PROXIES` prefix
 
 **Check `TRUSTED_PROXIES` before upgrading** (in a Compose installation, in

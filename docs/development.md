@@ -74,37 +74,58 @@ CHATTERMOST_POSTGRES_TEST_URL="postgresql://chattermost_app:dev-postgres-passwor
 
 ## Storage scaling
 
-The whole `StoreState` lives in memory and is persisted as one document (the
-`RuntimeState` row `default`, or the JSON store file). Each write runs against a
-copy-on-write draft (`createDraft` in `src/server/store.ts`): a top-level field
-such as `posts` or `sessions` is copied only when the writer reads or assigns it,
-and untouched fields are shared with the previous state, which is never mutated.
-Postgres then stores only the touched fields with one atomic
-`UPDATE ... SET value = value || patch`; the first write after startup stores the
-whole hydrated document, and a missing row falls back to a whole-document write.
-The JSON store rewrites its file compactly. A write that does not touch posts
-therefore costs the same with 100 or 100,000 posts, which
-`tests/vitest/store-scaling.test.ts` guards. A write that touches `posts` still
-copies and sends the whole posts array, so its cost grows with history.
+The whole `StoreState` lives in memory. Each write runs against a copy-on-write
+draft (`createDraft` in `src/server/store-draft.ts`): a top-level field such as
+`sessions` is copied only when the writer reads or assigns it, and untouched fields
+are shared with the previous state, which is never mutated. The collections that
+grow with history (`posts`, `postEditHistory`, `reactions`, `files`, `auditLogs`,
+`supervisionEvents`) go further: the writer gets a proxy of the array whose
+elements are copy-on-write proxies too, so a write copies only the elements it
+changes and the store learns exactly which elements are new, changed or gone.
+A writer that throws leaves nothing behind (`discard`).
 
-The document layout is unchanged, so operator scripts that read
-`RuntimeState.value`, backups and rollback to earlier releases keep working.
+**Postgres** keeps one `RuntimeEntity` row per element of those collections
+(`collection`, `id`, `ord`, `value` JSONB; `ord` keeps the in-memory order) and the
+rest of the state as the small `RuntimeState` document `core`. A write upserts
+and deletes only the rows it changed and merges the touched core fields
+(`value || patch`), all in one transaction, so a crash leaves either the old or
+the new state. Order keys are kept while they still ascend; new elements get keys
+between their neighbours (appends after the last, prepends before the first), and
+only a reordering such as a sort renumbers a collection.
 
-Planned next steps, in order:
+**Compatibility with earlier releases.** Releases up to 0.11.0 read and write the
+whole state as the `RuntimeState` document `default`. The store keeps that
+document as a **mirror**: it is rewritten at every clean shutdown (the manager's
+backup, upgrade and rollback all drain the app first) and every
+`LEGACY_STATE_MIRROR_SECONDS` (default 300) while writes happen. A third row,
+`layout`, records the `update_at` of the `default` document the rows last matched.
+At start:
 
-1. **Per-entity rows for history.** Add an expansion-only migration with a
-   generic `RuntimeEntity ("collection", "id", "value" JSONB, "update_at")` table
-   and move `posts`, `postEditHistory`, `reactions` and `files` there. The
-   service layer records which entity IDs a write inserts, changes or removes,
-   and the store writes those rows plus the document patch in one transaction,
-   so a crash leaves either the old or the new state.
-2. **Crash-safe migration.** On first start of that release, one transaction
-   copies the arrays into `RuntimeEntity` (`ON CONFLICT DO NOTHING`), empties
-   them in the document and sets `storageLayout: 2`; an interrupted migration
-   rolls back completely and reruns. The release raises `schema_generation` in
-   `deploy/schema-policy.json`, because earlier images would read an empty
-   history: rolling back past it requires restoring the pre-upgrade backup,
-   which the manager's schema-generation check enforces.
-3. **Stop holding all history in memory.** Serve channel pages, search and
-   `since=` changes from indexed queries instead of the in-memory arrays.
+- `layout` matches `default`: the rows and `core` are loaded (the normal case).
+- No `layout` yet, or `default` was written by an earlier release since the last
+  mirror (it ran after a rollback): the store **migrates** from `default`. One
+  transaction replaces every row, writes `core` and writes `layout`; `default` is
+  left as it was. An interrupted migration rolls back completely and simply runs
+  again at the next start, so it is idempotent and resumable.
+- A read-only preflight on a database not migrated yet reads `default` and writes
+  nothing.
 
+So `rollback` to 0.9.0, 0.10.0 or 0.11.0 keeps working and keeps the messages
+written since the upgrade, and the next upgrade picks up what the earlier release
+wrote meanwhile. The exception is a crash (no clean shutdown) followed by a
+rollback: the earlier release then misses what was written after the last mirror.
+The migration adds only a table and an index (`schema_generation` stays 1).
+
+The JSON store (development and tests) still rewrites its whole file compactly.
+
+`tests/vitest/store-scaling.test.ts` guards the in-memory cost (a post write with
+100,000 stored posts; it took about 400 ms before per-element drafts) and
+`tests/vitest/postgres-store.test.ts` runs the load test against real Postgres in
+CI: 100,000 posts migrated, then each post write stores two rows and a few KB,
+with a bounded median duration. It also proves the migration, the mirror, the
+re-migration after an earlier release wrote `default`, and a failing migration
+leaving nothing behind.
+
+Next step: stop holding all history in memory. Serve channel pages, search and
+`since=` changes from indexed queries on `RuntimeEntity` (or the normalized
+tables) instead of the in-memory arrays, which a write still scans with `find`.
