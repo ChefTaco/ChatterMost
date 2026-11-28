@@ -34,7 +34,10 @@ Hermes instructions live in the [client guide](clients.md),
   `GET /api/v4/users/me/teams/{team_id}/channels/members` (the signed-in member's
   `msg_count`, `mention_count` and `last_viewed_at` per channel; unread messages
   are the channel's `total_msg_count` minus `msg_count`), so the UI can show
-  unread badges. The route itself is unchanged.
+  unread badges. The route itself is unchanged. The client config
+  (`GET /api/v4/config/client`, also in the browser contract) now sends
+  `ChannelReadState: "mentions-v1"`; the UI shows badges only when it is present,
+  so it shows none against an earlier server.
 
 ## Changes in 0.11.0
 

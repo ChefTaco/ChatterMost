@@ -41,6 +41,19 @@ async function call<T>(server: TestServer, token: string, path: string, method =
 }
 
 describe('per-member unread and mention counts', () => {
+  it('advertises the read state in the client config browser clients gate badges on', async () => {
+    const server = await createTestServer();
+    try {
+      const response = await server.app.request('/api/v4/config/client?format=old');
+      expect(response.status).toBe(200);
+      expect(chatBrowserResponseSchema('/config/client?format=old').parse(await response.json())).toMatchObject({ ChannelReadState: 'mentions-v1' });
+      // An older server sends no ChannelReadState and still satisfies the contract.
+      expect(chatBrowserResponseSchema('/config/client').parse({ Version: '9.0.0' })).toEqual({ Version: '9.0.0' });
+    } finally {
+      await server.store.close();
+    }
+  });
+
   it('counts unread messages and mentions per member, clears them on view and serves them through the browser contract', async () => {
     const server = await createTestServer();
     try {

@@ -330,6 +330,10 @@ export class PrivacySettingsService {
   }
 }
 
+const CHANNEL_WIDE_MENTIONS = new Set(['channel', 'all', 'here']);
+/** Advertised in the client config: members' msg_count and mention_count follow published posts. */
+const CHANNEL_READ_STATE = 'mentions-v1';
+
 export class ConfigService {
   public constructor(
     private readonly store: StateStore,
@@ -368,6 +372,8 @@ export class ConfigService {
       FeatureFlagDataRetention: true,
       FeatureFlagPluginPlaybooks: false,
       CompatibilityProfile: this.env.COMPATIBILITY_PROFILE,
+      // Browser clients show unread and mention badges only when the server keeps per-member counts.
+      ChannelReadState: CHANNEL_READ_STATE,
       DesktopCompatibilityProfile: 'mattermost-desktop-compatible',
       EnableLdap: false,
       EnableSaml: false,
@@ -3999,7 +4005,6 @@ export function extractMentions(message: string): string[] {
   return [...message.matchAll(/@([a-z0-9._-]+)/giu)].map((match) => match[1] ?? '');
 }
 
-const CHANNEL_WIDE_MENTIONS = new Set(['channel', 'all', 'here']);
 
 /**
  * The members a published post mentions, by Mattermost's rules: every other member of a direct or

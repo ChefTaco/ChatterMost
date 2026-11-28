@@ -14,6 +14,41 @@
     }
   },
   "paths": {
+    "/api/v4/config/client": {
+      "get": {
+        "security": [
+          {
+            "nativeSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Browser-consumed Mattermost-compatible response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "type": "object",
+                  "properties": {
+                    "Version": {
+                      "type": "string"
+                    },
+                    "ChannelReadState": {
+                      "type": "string",
+                      "const": "mentions-v1"
+                    }
+                  },
+                  "required": [
+                    "Version"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v4/users/me": {
       "get": {
         "security": [
