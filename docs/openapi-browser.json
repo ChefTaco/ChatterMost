@@ -14,6 +14,41 @@
     }
   },
   "paths": {
+    "/api/v4/config/client": {
+      "get": {
+        "security": [
+          {
+            "nativeSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Browser-consumed Mattermost-compatible response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "type": "object",
+                  "properties": {
+                    "Version": {
+                      "type": "string"
+                    },
+                    "ChannelReadState": {
+                      "type": "string",
+                      "const": "mentions-v1"
+                    }
+                  },
+                  "required": [
+                    "Version"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v4/users/me": {
       "get": {
         "security": [
@@ -459,6 +494,115 @@
                       "creator_id"
                     ],
                     "additionalProperties": false
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v4/users/me/teams/{team_id}/channels/members": {
+      "get": {
+        "security": [
+          {
+            "nativeSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Browser-consumed Mattermost-compatible response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "channel_id": {
+                        "type": "string"
+                      },
+                      "user_id": {
+                        "type": "string"
+                      },
+                      "roles": {
+                        "type": "string"
+                      },
+                      "last_viewed_at": {
+                        "type": "number"
+                      },
+                      "msg_count": {
+                        "type": "number"
+                      },
+                      "mention_count": {
+                        "type": "number"
+                      },
+                      "notify_props": {
+                        "type": "object",
+                        "propertyNames": {
+                          "type": "string"
+                        },
+                        "additionalProperties": {
+                          "$ref": "#/$defs/__schema0"
+                        }
+                      },
+                      "last_update_at": {
+                        "type": "number"
+                      },
+                      "scheme_user": {
+                        "type": "boolean"
+                      },
+                      "scheme_admin": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "channel_id",
+                      "user_id",
+                      "roles",
+                      "last_viewed_at",
+                      "msg_count",
+                      "mention_count",
+                      "notify_props",
+                      "last_update_at",
+                      "scheme_user",
+                      "scheme_admin"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "$defs": {
+                    "__schema0": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/$defs/__schema0"
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "propertyNames": {
+                            "type": "string"
+                          },
+                          "additionalProperties": {
+                            "$ref": "#/$defs/__schema0"
+                          }
+                        }
+                      ]
+                    }
                   }
                 }
               }

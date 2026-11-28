@@ -15,7 +15,7 @@ Supported endpoint groups include:
 
 - System ping/status/version, client config, license, timezones, notices, logs, metrics, and HA status.
 - Login/type, login/logout, cookie sessions, bearer tokens, bot tokens, and personal access tokens.
-- Users, profile images, teams, team membership, channels, channel membership, DMs, group DMs, unread/view markers, and channel privacy.
+- Users, profile images, teams, team membership, channels, channel membership, DMs, group DMs, unread/view markers with per-member unread and mention counts, and channel privacy.
 - Posts, threads, edit history, search, pins, ephemeral messages, reactions, files, file metadata, thumbnails/previews, preferences, typing, and statuses.
 - Slash-command listing, autocomplete, suggestions, and execution for Hermes bot conversations; Mattermost-compatible import; push/notification no-op compatibility; desktop compatibility metadata; and disabled-by-default SSO discovery.
 - Admin users/invites, supervision policy/events, native agent registry, agent bindings, incoming webhooks (create, list, disable, rotate, delete), outgoing webhooks (disabled by default), and policy simulation.

@@ -15,6 +15,53 @@ publish a new version only for an intentional distribution change. Client and
 Hermes instructions live in the [client guide](clients.md),
 [Hermes guide](hermes-compatibility.md) and [agent runbook](../AGENTS.md#installation-runbook-for-agents).
 
+## Unreleased
+
+- **Unread and mention counts per member.** Each published post now updates the
+  channel members' read state the way Mattermost does: the author has read the
+  channel up to their own post (webhook posts stay unread for the webhook owner),
+  and every other member of a direct or group conversation, each member named
+  with `@username`, and everyone for `@channel`, `@all` or `@here` (unless their
+  channel `ignore_channel_mentions` is `on`) gains a mention; a webhook post can
+  mention its owner, and mentions inside code spans and fences do not count.
+  Viewing a channel clears both, as before. A post held or quarantined by
+  supervision is no longer added to the channel's `total_msg_count` (members who
+  cannot see it no longer see it as unread) and counts no mention; it joins the
+  count when a moderator approves it. The
+  `posted` WebSocket event carries the Mattermost `mentions` field (a JSON array
+  of the mentioned member IDs) when anyone is mentioned. Counting starts with
+  this release: mentions made earlier are not counted, and members who never
+  viewed a channel through a client that marks it viewed see its whole history
+  as unread until they open it.
+- **Browser contract exports channel read state.** `src/shared/browser-chat.ts`
+  and `docs/openapi-browser.json` now include
+  `GET /api/v4/users/me/teams/{team_id}/channels/members` (the signed-in member's
+  `msg_count`, `mention_count` and `last_viewed_at` per channel; unread messages
+  are the channel's `total_msg_count` minus `msg_count`), so the UI can show
+  unread badges. The route itself is unchanged. The client config
+  (`GET /api/v4/config/client`, also in the browser contract) now sends
+  `ChannelReadState: "mentions-v1"`; the UI shows badges only when it is present,
+  so it shows none against an earlier server.
+- **History in per-entity rows (Postgres).** Posts, edit history, reactions, file
+  records, audit and supervision events move from the single `RuntimeState`
+  document into one `RuntimeEntity` row each (expansion-only migration
+  `202611280000_runtime_entity`; `schema_generation` stays 1). Writes copy and store
+  only the elements and fields they change, in one transaction: with 100,000 posts
+  a post write stores two rows and about 1 KB instead of the whole history (a CI
+  load test bounds rows, bytes and median duration). The first start migrates in
+  one transaction and keeps the `default` document as a mirror, rewritten at clean
+  shutdown and every `LEGACY_STATE_MIRROR_SECONDS` (default 300), so `rollback` to
+  0.9.0-0.11.0 keeps the messages written since the upgrade. A start after an
+  earlier release wrote `default` migrates from it again. See the
+  [upgrade notes](upgrading.md#unreleased-history-moves-into-per-entity-rows).
+  The lifecycle proof for the next release must exercise this path (migration,
+  rollback with post-upgrade writes, re-upgrade, restore) on both architectures.
+- **Manager: `start` after a rollback.** When the recorded schema is newer than the
+  selected release's own (a rollback across a release that added a migration), `start`
+  validates it with the newest verified validator instead of running the selected
+  release's migrator, which refuses a lineage it does not know. The lifecycle proof
+  gains `start_after_rollback`.
+
 ## Changes in 0.11.0
 
 Released 2026-11-28. **Check `TRUSTED_PROXIES` before upgrading:** an entry

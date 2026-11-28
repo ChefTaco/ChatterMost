@@ -93,6 +93,44 @@ class ManagerTests(unittest.TestCase):
         self.assertFalse(self.module['compatible'](release, {**schema, 'schema_generation': 2}))
         self.assertFalse(self.module['compatible'](release, {**schema, 'lineage_ancestry': ['f' * 64]}))
 
+    def test_start_after_rollback_validates_the_newer_lineage_instead_of_the_old_migrator(self):
+        root = self.install('start-after-rollback')
+        namespace = self.module['start'].__globals__
+        release = self.module['metadata'](self.package)
+        own = self.module['schema_record'](release)
+        newer = {**own, 'schema_lineage_digest': 'a' * 64, 'migration_set_digest': 'b' * 64,
+                 'lineage_ancestry': [*own['lineage_ancestry'], 'a' * 64]}
+        calls = []
+        def compose(_root, *args, capture=False, **_kwargs):
+            calls.append(args)
+            return b'' if capture else None
+        replaced = {'compose': compose, 'require_schema': lambda _root, schema: calls.append(('require', schema['schema_lineage_digest'])),
+                    'validate_schema': lambda _root, schema: calls.append(('validate', schema['schema_lineage_digest'])),
+                    'ready': lambda _root, release=None: calls.append(('ready',)),
+                    'cached_release': lambda _root, _version: release}
+        saved = {name: namespace[name] for name in replaced}
+        namespace.update(replaced)
+        try:
+            # Same lineage as the selected release: its migrator runs as before.
+            self.module['start'](root)
+            self.assertIn(('run', '--rm', 'migrate'), calls)
+            self.assertNotIn(('validate', own['schema_lineage_digest']), calls)
+            # A rollback left the newer lineage recorded: validate it, never run the old migrator.
+            calls.clear()
+            state = json.loads((root / 'state.json').read_text())
+            self.module['private_write'](root / 'state.json', {**state, 'schema': newer})
+            self.module['start'](root)
+            self.assertNotIn(('run', '--rm', 'migrate'), calls)
+            self.assertEqual([call for call in calls if call[0] in ('validate', 'require', 'ready')], [('validate', 'a' * 64), ('require', 'a' * 64), ('ready',)])
+            # An incompatible recorded generation is refused before anything starts.
+            calls.clear()
+            self.module['private_write'](root / 'state.json', {**state, 'schema': {**newer, 'schema_generation': 2}})
+            with self.assertRaisesRegex(RuntimeError, 'incompatible'):
+                self.module['start'](root)
+            self.assertNotIn(('ready',), calls)
+        finally:
+            namespace.update(saved)
+
     def test_release_hash_and_cached_bytes_are_both_checked(self):
         root = self.install('integrity')
         archive = (self.work / 'bundle' / f'chattermost-{self.version}.tar.gz').read_bytes()
