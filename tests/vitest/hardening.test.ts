@@ -566,9 +566,24 @@ describe('Security and correctness hardening', () => {
     await view();
     expect(await unreadCount()).toBe(0);
 
-    const posted = await server.app.request('/api/v4/posts', {
+    // The author has read the channel up to their own post, as in Mattermost.
+    const own = await server.app.request('/api/v4/posts', {
       method: 'POST',
       headers: bearer(adminToken),
+      body: JSON.stringify({ channel_id: channelId, message: 'my own message' })
+    });
+    expect(own.status).toBe(201);
+    expect(await unreadCount()).toBe(0);
+
+    const member = await createMember(server, adminToken, 'unread-poster');
+    await server.app.request(`/api/v4/channels/${channelId}/members`, {
+      method: 'POST',
+      headers: bearer(adminToken),
+      body: JSON.stringify({ user_id: member.userId })
+    });
+    const posted = await server.app.request('/api/v4/posts', {
+      method: 'POST',
+      headers: bearer(member.token),
       body: JSON.stringify({ channel_id: channelId, message: 'a new message' })
     });
     expect(posted.status).toBe(201);

@@ -329,6 +329,13 @@ export const chatBrowserRoutes: {
     path: '/users/me/teams/{team_id}/channels',
     response: z.array(mattermostChannelSchema)
   },
+  // The signed-in member's read state for each of those channels: unread messages are the
+  // channel's total_msg_count minus msg_count; mention_count clears when the channel is viewed.
+  {
+    method: 'GET',
+    path: '/users/me/teams/{team_id}/channels/members',
+    response: z.array(mattermostChannelMemberSchema)
+  },
   { method: 'POST', path: '/users/search', response: z.array(mattermostUserSchema) },
   { method: 'PUT', path: '/users/{user_id}/patch', response: mattermostUserSchema },
   {

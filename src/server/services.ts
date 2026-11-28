@@ -1998,12 +1998,16 @@ export class PostService {
       },
       lifecycleState
     };
+    // Only a post every member can read counts as a mention; resolved before the write so the
+    // write copies channel members, not users.
+    const mentionedIds = lifecycleState === 'approved' ? this.store.read((state) => mentionedMemberIds(state, channel, post)) : [];
     await this.store.write((state) => {
       state.posts.push(post);
       const channel = state.channels.find((candidate) => candidate.id === input.channelId);
       if (channel !== undefined && lifecycleState !== 'submitted') {
         channel.lastPostAt = now;
         channel.totalMsgCount += 1;
+        countPostForMembers(state, channel, post, mentionedIds, now);
       }
       if (post.rootId !== '') {
         const root = state.posts.find((candidate) => candidate.id === post.rootId);
@@ -2033,7 +2037,9 @@ export class PostService {
           channel_id: input.channelId,
           channel_type: channel.type,
           team_id: channel.teamId,
-          sender_name: input.actor.username
+          sender_name: input.actor.username,
+          // Mattermost-compatible: the mentioned members' IDs, so clients can update mention badges live.
+          ...(mentionedIds.length > 0 ? { mentions: JSON.stringify(mentionedIds) } : {})
         },
         this.audience(post)
       );
@@ -3991,6 +3997,53 @@ function imageDimensions(mimeType: string, bytes: Uint8Array): { width: number; 
 
 export function extractMentions(message: string): string[] {
   return [...message.matchAll(/@([a-z0-9._-]+)/giu)].map((match) => match[1] ?? '');
+}
+
+const CHANNEL_WIDE_MENTIONS = new Set(['channel', 'all', 'here']);
+
+/**
+ * The members a published post mentions, by Mattermost's rules: every other member of a direct or
+ * group conversation; in a channel, members named with `@username`, and everyone for `@channel`,
+ * `@all` or `@here` unless their channel notification settings ignore channel-wide mentions.
+ */
+export function mentionedMemberIds(state: Readonly<StoreState>, channel: Pick<ChannelRecord, 'id' | 'type'>, post: Pick<PostRecord, 'userId' | 'message'>): string[] {
+  const direct = channel.type === 'D' || channel.type === 'G';
+  const names = new Set(extractMentions(post.message).flatMap((name) => [name.toLowerCase(), name.toLowerCase().replace(/[._-]+$/u, '')]));
+  const channelWide = [...names].some((name) => CHANNEL_WIDE_MENTIONS.has(name));
+  const mentioned: string[] = [];
+  for (const member of state.channelMembers) {
+    if (member.channelId !== channel.id || member.userId === post.userId) continue;
+    if (direct || (channelWide && member.notifyProps.ignore_channel_mentions !== 'on')) {
+      mentioned.push(member.userId);
+      continue;
+    }
+    const user = state.users.find((candidate) => candidate.id === member.userId);
+    if (user !== undefined && user.deleteAt === 0 && names.has(user.username.toLowerCase())) mentioned.push(member.userId);
+  }
+  return mentioned;
+}
+
+/**
+ * Per-member unread bookkeeping for a post that joined the channel's message count. The author has
+ * read the channel up to their own post (as in Mattermost; a webhook post stays unread for its
+ * owner), and each mentioned member gains a mention. Unread messages are `total_msg_count - msg_count`.
+ */
+function countPostForMembers(state: StoreState, channel: ChannelRecord, post: PostRecord, mentionedIds: readonly string[], now: number): void {
+  const authorReads = post.props.from_webhook !== 'true';
+  if (!authorReads && mentionedIds.length === 0) return;
+  const mentioned = new Set(mentionedIds);
+  for (const member of state.channelMembers) {
+    if (member.channelId !== channel.id) continue;
+    if (member.userId === post.userId && authorReads) {
+      member.msgCount = channel.totalMsgCount;
+      member.mentionCount = 0;
+      member.lastViewedAt = now;
+      member.lastUpdateAt = now;
+    } else if (mentioned.has(member.userId)) {
+      member.mentionCount += 1;
+      member.lastUpdateAt = now;
+    }
+  }
 }
 
 export function extractHashtags(message: string): string[] {
