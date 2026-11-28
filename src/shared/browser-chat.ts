@@ -307,6 +307,13 @@ export const browserReactionSchema = z.object({
     .max(64)
     .regex(/^[^\s/\\?#%.:;<>"'&\p{Cc}]+$/u)
 });
+// The client-config keys browser clients read. A server that keeps per-member unread and
+// mention counts (see /users/me/teams/{team_id}/channels/members) sends ChannelReadState.
+export const browserClientConfigSchema = z.object({
+  Version: z.string(),
+  ChannelReadState: z.literal('mentions-v1').optional()
+});
+export type BrowserClientConfig = z.infer<typeof browserClientConfigSchema>;
 export const browserChatContractVersion = 1;
 const emoji = z.object({ id: z.string(), name: z.string(), emoji: z.string() });
 const upload = z.object({
@@ -321,6 +328,7 @@ export const chatBrowserRoutes: {
   response: z.ZodType;
   request?: z.ZodType;
 }[] = [
+  { method: 'GET', path: '/config/client', response: browserClientConfigSchema },
   { method: 'GET', path: '/users/me', response: mattermostUserSchema },
   { method: 'GET', path: '/users/me/teams', response: z.array(mattermostTeamSchema) },
   { method: 'GET', path: '/users/me/channels', response: z.array(mattermostChannelSchema) },
@@ -328,6 +336,13 @@ export const chatBrowserRoutes: {
     method: 'GET',
     path: '/users/me/teams/{team_id}/channels',
     response: z.array(mattermostChannelSchema)
+  },
+  // The signed-in member's read state for each of those channels: unread messages are the
+  // channel's total_msg_count minus msg_count; mention_count clears when the channel is viewed.
+  {
+    method: 'GET',
+    path: '/users/me/teams/{team_id}/channels/members',
+    response: z.array(mattermostChannelMemberSchema)
   },
   { method: 'POST', path: '/users/search', response: z.array(mattermostUserSchema) },
   { method: 'PUT', path: '/users/{user_id}/patch', response: mattermostUserSchema },

@@ -15,6 +15,34 @@ publish a new version only for an intentional distribution change. Client and
 Hermes instructions live in the [client guide](clients.md),
 [Hermes guide](hermes-compatibility.md) and [agent runbook](../AGENTS.md#installation-runbook-for-agents).
 
+## Unreleased
+
+- **Unread and mention counts per member.** Each published post now updates the
+  channel members' read state the way Mattermost does: the author has read the
+  channel up to their own post (webhook posts stay unread for the webhook owner),
+  and every other member of a direct or group conversation, each member named
+  with `@username`, and everyone for `@channel`, `@all` or `@here` (unless their
+  channel `ignore_channel_mentions` is `on`) gains a mention; a webhook post can
+  mention its owner, and mentions inside code spans and fences do not count.
+  Viewing a channel clears both, as before. A post held or quarantined by
+  supervision is no longer added to the channel's `total_msg_count` (members who
+  cannot see it no longer see it as unread) and counts no mention; it joins the
+  count when a moderator approves it. The
+  `posted` WebSocket event carries the Mattermost `mentions` field (a JSON array
+  of the mentioned member IDs) when anyone is mentioned. Counting starts with
+  this release: mentions made earlier are not counted, and members who never
+  viewed a channel through a client that marks it viewed see its whole history
+  as unread until they open it.
+- **Browser contract exports channel read state.** `src/shared/browser-chat.ts`
+  and `docs/openapi-browser.json` now include
+  `GET /api/v4/users/me/teams/{team_id}/channels/members` (the signed-in member's
+  `msg_count`, `mention_count` and `last_viewed_at` per channel; unread messages
+  are the channel's `total_msg_count` minus `msg_count`), so the UI can show
+  unread badges. The route itself is unchanged. The client config
+  (`GET /api/v4/config/client`, also in the browser contract) now sends
+  `ChannelReadState: "mentions-v1"`; the UI shows badges only when it is present,
+  so it shows none against an earlier server.
+
 ## Changes in 0.11.0
 
 Released 2026-11-28. **Check `TRUSTED_PROXIES` before upgrading:** an entry
