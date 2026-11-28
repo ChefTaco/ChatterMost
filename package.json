@@ -24,6 +24,7 @@
     "deploy": "bash scripts/deploy.sh",
     "privacy:check": "node scripts/check-privacy.mjs",
     "privacy:test": "node --test tests/privacy/*.test.mjs",
+    "check:doc-versions": "node scripts/check-doc-versions.mjs && node --test scripts/check-doc-versions.test.mjs",
     "container:test": "python3 -m unittest discover -s tests/container -p 'test_*.py'",
     "contracts:browser": "tsx scripts/export-browser-contracts.ts",
     "contracts:browser:chat": "tsx scripts/export-chat-browser-contracts.ts",

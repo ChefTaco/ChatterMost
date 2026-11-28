@@ -17,6 +17,8 @@ export default tseslint.config(
       'scripts/release-manifest.mjs',
       'scripts/schema-policy.mjs',
       'scripts/check-privacy.mjs',
+      'scripts/check-doc-versions.mjs',
+      'scripts/check-doc-versions.test.mjs',
       'tests/privacy/**'
     ]
   },
