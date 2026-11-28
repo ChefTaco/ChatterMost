@@ -51,6 +51,7 @@ Run the full gate before finishing code changes:
 npm audit --audit-level=moderate
 npm run privacy:check
 npm run privacy:test
+npm run check:doc-versions
 npm run container:test
 npm run typecheck
 npm run lint
