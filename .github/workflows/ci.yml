@@ -11,7 +11,13 @@ permissions:
 
 jobs:
   verify:
+    name: verify (Node ${{ matrix.node-version }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # The image runs on the Node 26 runtime image; 24 is the oldest supported line.
+        node-version: [24.22.3, 26.13.1]
     env:
       DATABASE_URL: postgresql://chattermost_ci:ci-postgres-password@localhost:55432/chattermost?schema=public
       SHADOW_DATABASE_URL: postgresql://chattermost_ci:ci-postgres-password@localhost:55432/chattermost_shadow?schema=public
@@ -36,12 +42,13 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 24.22.3
+          node-version: ${{ matrix.node-version }}
           cache: npm
       - run: npm ci
       - run: npm audit --audit-level=moderate
       - run: npm run privacy:check
       - run: npm run privacy:test
+      - run: npm run check:doc-versions
       - run: npm run container:test
       - name: Verify actual Docker build context privacy
         run: python3 tests/container/context.py
