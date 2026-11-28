@@ -2005,15 +2005,20 @@ export class PostService {
       lifecycleState
     };
     // Only a post every member can read counts as a mention; resolved before the write so the
-    // write copies channel members, not users.
+    // write never copies users.
     const mentionedIds = lifecycleState === 'approved' ? this.store.read((state) => mentionedMemberIds(state, channel, post)) : [];
     await this.store.write((state) => {
       state.posts.push(post);
       const channel = state.channels.find((candidate) => candidate.id === input.channelId);
       if (channel !== undefined && lifecycleState !== 'submitted') {
         channel.lastPostAt = now;
-        channel.totalMsgCount += 1;
-        countPostForMembers(state, channel, post, mentionedIds, now);
+        // A quarantined post is visible only to its author and administrators, so it is not
+        // unread for anyone else; it joins the count if a moderator approves it.
+        if (lifecycleState === 'approved') channel.totalMsgCount += 1;
+        // Writes are serialised, so a read here sees the state this write starts from. Replacing the
+        // memberships with an array that shares every unchanged row avoids deep-copying them all.
+        const members = this.store.read((current) => withPostReadState(current.channelMembers, channel, post, mentionedIds, now));
+        if (members !== undefined) state.channelMembers = members;
       }
       if (post.rootId !== '') {
         const root = state.posts.find((candidate) => candidate.id === post.rootId);
@@ -3353,6 +3358,11 @@ export class SupervisionService {
       if (target === undefined) {
         throw notFound('Post');
       }
+      // A held post that becomes visible joins its channel's message count (unread for members).
+      if (decision === 'approved' && target.lifecycleState !== 'approved' && target.lifecycleState !== 'deleted' && target.deleteAt === 0) {
+        const channel = state.channels.find((candidate) => candidate.id === target.channelId);
+        if (channel !== undefined) channel.totalMsgCount += 1;
+      }
       target.lifecycleState = decision;
       target.updateAt = nowMs();
       return target;
@@ -4007,48 +4017,59 @@ export function extractMentions(message: string): string[] {
 
 
 /**
+ * The `@names` a message mentions for unread counting, lower-cased, ignoring code fences and inline
+ * code as Mattermost does. Trailing punctuation is also tried without it (`@alice.` names alice).
+ */
+export function mentionNames(message: string): Set<string> {
+  const prose = message.replace(/(```|~~~)[\s\S]*?(?:\1|$)/gu, ' ').replace(/`[^`\n]*`/gu, ' ');
+  return new Set(extractMentions(prose).flatMap((name) => [name.toLowerCase(), name.toLowerCase().replace(/[._-]+$/u, '')]));
+}
+
+/**
  * The members a published post mentions, by Mattermost's rules: every other member of a direct or
  * group conversation; in a channel, members named with `@username`, and everyone for `@channel`,
- * `@all` or `@here` unless their channel notification settings ignore channel-wide mentions.
+ * `@all` or `@here` unless their channel notification settings ignore channel-wide mentions. A
+ * webhook post is authored as its owner, who can still be mentioned by it.
  */
-export function mentionedMemberIds(state: Readonly<StoreState>, channel: Pick<ChannelRecord, 'id' | 'type'>, post: Pick<PostRecord, 'userId' | 'message'>): string[] {
+export function mentionedMemberIds(state: Readonly<StoreState>, channel: Pick<ChannelRecord, 'id' | 'type'>, post: Pick<PostRecord, 'userId' | 'message' | 'props'>): string[] {
   const direct = channel.type === 'D' || channel.type === 'G';
-  const names = new Set(extractMentions(post.message).flatMap((name) => [name.toLowerCase(), name.toLowerCase().replace(/[._-]+$/u, '')]));
+  const names = direct ? new Set<string>() : mentionNames(post.message);
+  if (!direct && names.size === 0) return [];
   const channelWide = [...names].some((name) => CHANNEL_WIDE_MENTIONS.has(name));
+  const named = new Set(direct ? [] : state.users.filter((user) => user.deleteAt === 0 && names.has(user.username.toLowerCase())).map((user) => user.id));
+  const skipAuthor = post.props.from_webhook !== 'true';
   const mentioned: string[] = [];
   for (const member of state.channelMembers) {
-    if (member.channelId !== channel.id || member.userId === post.userId) continue;
-    if (direct || (channelWide && member.notifyProps.ignore_channel_mentions !== 'on')) {
-      mentioned.push(member.userId);
-      continue;
-    }
-    const user = state.users.find((candidate) => candidate.id === member.userId);
-    if (user !== undefined && user.deleteAt === 0 && names.has(user.username.toLowerCase())) mentioned.push(member.userId);
+    if (member.channelId !== channel.id || (skipAuthor && member.userId === post.userId)) continue;
+    if (direct || named.has(member.userId) || (channelWide && member.notifyProps.ignore_channel_mentions !== 'on')) mentioned.push(member.userId);
   }
   return mentioned;
 }
 
 /**
- * Per-member unread bookkeeping for a post that joined the channel's message count. The author has
- * read the channel up to their own post (as in Mattermost; a webhook post stays unread for its
+ * The memberships after a post that joined its channel, or undefined when none changed. The author
+ * has read the channel up to their own post (as in Mattermost; a webhook post stays unread for its
  * owner), and each mentioned member gains a mention. Unread messages are `total_msg_count - msg_count`.
+ * Unchanged rows are shared, not copied.
  */
-function countPostForMembers(state: StoreState, channel: ChannelRecord, post: PostRecord, mentionedIds: readonly string[], now: number): void {
+export function withPostReadState(members: readonly ChannelMemberRecord[], channel: Pick<ChannelRecord, 'id' | 'totalMsgCount'>, post: Pick<PostRecord, 'userId' | 'props'>, mentionedIds: readonly string[], now: number): ChannelMemberRecord[] | undefined {
   const authorReads = post.props.from_webhook !== 'true';
-  if (!authorReads && mentionedIds.length === 0) return;
+  if (!authorReads && mentionedIds.length === 0) return undefined;
   const mentioned = new Set(mentionedIds);
-  for (const member of state.channelMembers) {
-    if (member.channelId !== channel.id) continue;
-    if (member.userId === post.userId && authorReads) {
-      member.msgCount = channel.totalMsgCount;
-      member.mentionCount = 0;
-      member.lastViewedAt = now;
-      member.lastUpdateAt = now;
-    } else if (mentioned.has(member.userId)) {
-      member.mentionCount += 1;
-      member.lastUpdateAt = now;
+  let changed = false;
+  const next = members.map((member) => {
+    if (member.channelId !== channel.id) return member;
+    if (authorReads && member.userId === post.userId) {
+      changed = true;
+      return { ...member, msgCount: channel.totalMsgCount, mentionCount: 0, lastViewedAt: now, lastUpdateAt: now };
     }
-  }
+    if (mentioned.has(member.userId)) {
+      changed = true;
+      return { ...member, mentionCount: member.mentionCount + 1, lastUpdateAt: now };
+    }
+    return member;
+  });
+  return changed ? next : undefined;
 }
 
 export function extractHashtags(message: string): string[] {

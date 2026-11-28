@@ -22,8 +22,12 @@ Hermes instructions live in the [client guide](clients.md),
   channel up to their own post (webhook posts stay unread for the webhook owner),
   and every other member of a direct or group conversation, each member named
   with `@username`, and everyone for `@channel`, `@all` or `@here` (unless their
-  channel `ignore_channel_mentions` is `on`) gains a mention. Viewing a channel
-  clears both, as before. Posts held for moderation count no mention. The
+  channel `ignore_channel_mentions` is `on`) gains a mention; a webhook post can
+  mention its owner, and mentions inside code spans and fences do not count.
+  Viewing a channel clears both, as before. A post held or quarantined by
+  supervision is no longer added to the channel's `total_msg_count` (members who
+  cannot see it no longer see it as unread) and counts no mention; it joins the
+  count when a moderator approves it. The
   `posted` WebSocket event carries the Mattermost `mentions` field (a JSON array
   of the mentioned member IDs) when anyone is mentioned. Counting starts with
   this release: mentions made earlier are not counted, and members who never

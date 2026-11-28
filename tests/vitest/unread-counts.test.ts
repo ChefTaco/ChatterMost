@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
+import type { StoreState } from '../../src/server/domain.js';
+import { mentionNames, mentionedMemberIds, withPostReadState } from '../../src/server/services.js';
 import { chatBrowserResponseSchema } from '../../src/shared/browser-chat.js';
 import type { MattermostChannel, MattermostChannelMember } from '../../src/shared/mattermost.js';
 import { bearer, createTestServer, login, type TestServer } from './helpers.js';
@@ -130,7 +132,7 @@ describe('per-member unread and mention counts', () => {
     }
   });
 
-  it('does not count a held post as a mention before moderation', async () => {
+  it('does not count a held post as unread or a mention for members who cannot see it, until it is approved', async () => {
     const server = await createTestServer();
     try {
       const adminToken = await login(server);
@@ -147,11 +149,50 @@ describe('per-member unread and mention counts', () => {
       } finally {
         server.services.hub.detach(connection.id);
       }
-      const members = await call<MattermostChannelMember[]>(server, alice.token, `/users/me/teams/${team?.id ?? ''}/channels/members`);
-      expect(members.find((member) => member.channel_id === channel.id)).toMatchObject({ mention_count: 0 });
+      const aliceState = async () => {
+        const members = await call<MattermostChannelMember[]>(server, alice.token, `/users/me/teams/${team?.id ?? ''}/channels/members`);
+        const channels = await call<MattermostChannel[]>(server, alice.token, `/users/me/teams/${team?.id ?? ''}/channels`);
+        const member = members.find((value) => value.channel_id === channel.id);
+        const total = channels.find((value) => value.id === channel.id)?.total_msg_count ?? -1;
+        return { unread: total - (member?.msg_count ?? 0), mentions: member?.mention_count ?? -1 };
+      };
+      await call(server, alice.token, `/channels/members/${alice.userId}/view`, 'POST', { channel_id: channel.id });
+      const before = await aliceState();
+      frames.length = 0;
+      const held = await call<{ id: string }>(server, adminToken, '/posts', 'POST', { channel_id: channel.id, message: '@alice more forbidden words' });
+      expect(await aliceState()).toEqual(before);
+      expect(before.mentions).toBe(0);
       expect(frames.some((frame) => frame.includes('"mentions"'))).toBe(false);
+      await server.services.supervision.moderate(held.id, 'approved', server.services.users.getById(admin.id));
+      expect(await aliceState()).toEqual({ unread: before.unread + 1, mentions: 0 });
     } finally {
       await server.store.close();
     }
+  });
+
+  it('ignores mentions in code, lets a webhook post mention its owner and copies only changed memberships', () => {
+    expect([...mentionNames('ping @Alice. but not `@bob` or\n```\n@carol\n```\n~~~\n@dave\n~~~')]).toEqual(['alice.', 'alice']);
+    const member = (userId: string, channelId = 'c1', notifyProps: Record<string, string> = {}) => ({ id: userId + channelId, channelId, userId, roles: '', lastViewedAt: 0, msgCount: 0, mentionCount: 0, notifyProps, lastUpdateAt: 0, schemeUser: true, schemeAdmin: false });
+    const user = (id: string, deleteAt = 0) => ({ id, username: id, deleteAt });
+    const state = {
+      users: [user('owner'), user('alice'), user('gone', 1)],
+      channelMembers: [member('owner'), member('alice'), member('gone'), member('quiet', 'c1', { ignore_channel_mentions: 'on' }), member('alice', 'c2')]
+    } as unknown as StoreState;
+    const channel = { id: 'c1', type: 'O' as const, totalMsgCount: 7 };
+    expect(mentionedMemberIds(state, channel, { userId: 'owner', message: '@owner @alice @gone', props: {} })).toEqual(['alice']);
+    expect(mentionedMemberIds(state, channel, { userId: 'owner', message: '@owner @alice', props: { from_webhook: 'true' } })).toEqual(['owner', 'alice']);
+    expect(mentionedMemberIds(state, channel, { userId: 'owner', message: '@here', props: {} })).toEqual(['alice', 'gone']);
+    expect(mentionedMemberIds(state, channel, { userId: 'owner', message: 'no mentions', props: {} })).toEqual([]);
+    expect(mentionedMemberIds(state, { id: 'c1', type: 'D' }, { userId: 'owner', message: '`@x`', props: {} })).toEqual(['alice', 'gone', 'quiet']);
+
+    const next = withPostReadState(state.channelMembers, channel, { userId: 'owner', props: {} }, ['alice'], 99);
+    expect(next?.[0]).toMatchObject({ userId: 'owner', msgCount: 7, mentionCount: 0, lastViewedAt: 99 });
+    expect(next?.[1]).toMatchObject({ userId: 'alice', mentionCount: 1 });
+    // Unchanged rows (other members, other channels) are shared; the original rows are never mutated.
+    expect(next?.[2]).toBe(state.channelMembers[2]);
+    expect(next?.[4]).toBe(state.channelMembers[4]);
+    expect(state.channelMembers[1]?.mentionCount).toBe(0);
+    // A webhook post that mentions nobody changes nothing.
+    expect(withPostReadState(state.channelMembers, channel, { userId: 'owner', props: { from_webhook: 'true' } }, [], 99)).toBeUndefined();
   });
 });
