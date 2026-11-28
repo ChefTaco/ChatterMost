@@ -230,6 +230,59 @@ describe('Postgres layout migration and rollback to the whole-document layout', 
     await again.close();
   });
 
+  it.runIf(postgresUrl !== undefined)('rewrites the mirror after a stop without a clean shutdown, even when nothing is written', async () => {
+    if (postgresUrl === undefined) throw new Error('CHATTERMOST_POSTGRES_TEST_URL is required');
+    await resetRuntimeState(postgresUrl);
+    await writeLegacyDocument(postgresUrl, { ...createEmptyState(), posts: [syntheticPost(1)] }, 5_000);
+    const crashed = new PostgresStore(postgresUrl, false, { legacyMirrorSeconds: 0 });
+    await crashed.initialize();
+    await crashed.write((state) => {
+      state.posts.push(syntheticPost(2));
+    });
+    // No close(): the process died before its shutdown mirror.
+    await (crashed as unknown as { prisma: PrismaClient }).prisma.$disconnect();
+    expect((await legacyDocument(postgresUrl)).posts).toHaveLength(1);
+
+    const restarted = new PostgresStore(postgresUrl, false, { legacyMirrorSeconds: 0 });
+    await restarted.initialize();
+    expect(restarted.read((state) => state.posts)).toHaveLength(2);
+    await restarted.close();
+    expect((await legacyDocument(postgresUrl)).posts.map((post) => post.id)).toEqual([syntheticPost(1).id, syntheticPost(2).id]);
+  });
+
+  it.runIf(postgresUrl !== undefined)('mirrors every write accepted before close and refuses writes after it', async () => {
+    if (postgresUrl === undefined) throw new Error('CHATTERMOST_POSTGRES_TEST_URL is required');
+    await resetRuntimeState(postgresUrl);
+    const store = new PostgresStore(postgresUrl, false, { legacyMirrorSeconds: 0 });
+    await store.initialize();
+    const pending = store.write((state) => {
+      state.posts.push(syntheticPost(1));
+    });
+    const closing = store.close();
+    await expect(store.write((state) => {
+      state.posts.push(syntheticPost(2));
+    })).rejects.toThrow('closing');
+    await pending;
+    await closing;
+    expect((await legacyDocument(postgresUrl)).posts.map((post) => post.id)).toEqual([syntheticPost(1).id]);
+    expect(await entityCount(postgresUrl, 'posts')).toBe(1);
+  });
+
+  it.runIf(postgresUrl !== undefined)('lets concurrent starts migrate once and agree on the result', async () => {
+    if (postgresUrl === undefined) throw new Error('CHATTERMOST_POSTGRES_TEST_URL is required');
+    await resetRuntimeState(postgresUrl);
+    await writeLegacyDocument(postgresUrl, { ...createEmptyState(), posts: Array.from({ length: 2_000 }, (_value, index) => syntheticPost(index)) }, 6_000);
+    const stores = [0, 1, 2].map(() => new PostgresStore(postgresUrl, false, { legacyMirrorSeconds: 0 }));
+    await Promise.all(stores.map((store) => store.initialize()));
+    for (const store of stores) expect(store.read((state) => state.posts)).toHaveLength(2_000);
+    expect(await entityCount(postgresUrl, 'posts')).toBe(2_000);
+    const prisma = new PrismaClient({ datasources: { db: { url: postgresUrl } } });
+    const migrations = await prisma.$queryRawUnsafe<{ migrated: number }[]>('SELECT ("value"->>\'migratedAt\')::bigint AS "migrated" FROM "RuntimeState" WHERE "key" = \'layout\'');
+    await prisma.$disconnect();
+    expect(migrations).toHaveLength(1);
+    for (const store of stores) await (store as unknown as { prisma: PrismaClient }).prisma.$disconnect();
+  });
+
   it.runIf(postgresUrl !== undefined)('rolls an interrupted migration back completely and runs it again', async () => {
     if (postgresUrl === undefined) throw new Error('CHATTERMOST_POSTGRES_TEST_URL is required');
     await resetRuntimeState(postgresUrl);

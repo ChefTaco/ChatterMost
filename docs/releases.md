@@ -56,6 +56,11 @@ Hermes instructions live in the [client guide](clients.md),
   [upgrade notes](upgrading.md#unreleased-history-moves-into-per-entity-rows).
   The lifecycle proof for the next release must exercise this path (migration,
   rollback with post-upgrade writes, re-upgrade, restore) on both architectures.
+- **Manager: `start` after a rollback.** When the recorded schema is newer than the
+  selected release's own (a rollback across a release that added a migration), `start`
+  validates it with the newest verified validator instead of running the selected
+  release's migrator, which refuses a lineage it does not know. The lifecycle proof
+  gains `start_after_rollback`.
 
 ## Changes in 0.11.0
 

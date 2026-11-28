@@ -156,8 +156,18 @@ def start(root):
     infrastructure = ['postgres'] + (['redis'] if json.loads((root / 'installation.json').read_text())['redis'] else [])
     compose(root, 'up', '-d', '--wait', *infrastructure)
     compose(root, 'run', '--rm', 'initialize')
-    compose(root, 'run', '--rm', 'migrate')
-    require_schema(root, read_state(root)['schema'])
+    state = read_state(root)
+    selected = cached_release(root, state['current'])
+    if selected['schema']['schema_lineage_digest'] == state['schema']['schema_lineage_digest']:
+        compose(root, 'run', '--rm', 'migrate')
+    else:
+        # After a rollback the database keeps the newer release's migrations, which the selected
+        # release's migrator refuses as not its own prefix. Validate with the newest verified
+        # validator for the recorded lineage instead; the selected image must still be compatible.
+        if not compatible(selected, state['schema']):
+            raise RuntimeError('Selected release is incompatible with the recorded schema generation or lineage; use an explicit restore')
+        validate_schema(root, state['schema'])
+    require_schema(root, state['schema'])
     ready(root)
 
 

@@ -78,12 +78,22 @@ installation. Never edit `default` by hand while the application runs.
 
 **Rollback.** `rollback` drains the application first, which writes the mirror, so
 the earlier release starts on a `default` document that includes everything
-written since the upgrade. If the application stopped without a clean shutdown,
-the manager refuses the drain (`Application did not stop cleanly`); `start` the
-new release once and run `rollback` again rather than forcing anything, so the
-mirror is written from the authoritative rows. Whatever the earlier release then
-writes is picked up by the next upgrade: the new release sees that `default`
-changed after its last mirror and migrates from it again.
+written since the upgrade. If the application had not stopped cleanly (it crashed
+or was killed), the drain finds a non-zero exit, the rollback stops and the manager
+restarts the new release instead, reporting `Release activation failed; the prior
+application image was restored after schema checks. The database was not
+restored.` The new release then serves the authoritative rows and rewrites the
+mirror at its next clean stop, so run `rollback` again once `status` shows it
+ready; nothing needs forcing. Whatever the earlier release writes is picked up by
+the next upgrade: the new release sees that `default` changed after its last
+mirror and migrates from it again.
+
+After a rollback, `start` (for example after a host reboot or a `backup` that left
+the application stopped) works on the earlier release too: the earlier release's
+migrator does not know the newer migration and would refuse the database, so the
+manager installed by the upgrade, which stays in place after a rollback, validates
+the recorded schema with the newest verified validator instead and starts the
+selected release if it is compatible.
 
 **Restore.** A backup taken by the new release holds the rows, the `core` and
 `layout` rows and the mirrored `default` document, consistent because backups

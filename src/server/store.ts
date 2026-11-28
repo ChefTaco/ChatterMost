@@ -255,6 +255,7 @@ export class PostgresStore {
   private readonly indexes = new Map<EntityCollection, EntityIndex>(ENTITY_COLLECTIONS.map((collection) => [collection, new EntityIndex()]));
   /** A write happened since the `default` mirror was last rewritten. */
   private mirrorDirty = false;
+  private closing = false;
   private mirrorTimer: NodeJS.Timeout | null = null;
   private lastLegacyUpdateAt = 0;
   private readonly mirrorSeconds: number;
@@ -272,26 +273,33 @@ export class PostgresStore {
       await this.prisma.$executeRawUnsafe(RUNTIME_STATE_DDL);
       for (const statement of RUNTIME_ENTITY_DDL) await this.prisma.$executeRawUnsafe(statement);
     }
-    const rows = await this.prisma.$queryRawUnsafe<RuntimeStateRow[]>(
-      'SELECT "key", "value", "update_at"::text AS "update_at" FROM "RuntimeState" WHERE "key" IN ($1, $2, $3)', LEGACY_KEY, CORE_KEY, LAYOUT_KEY
-    );
-    const legacy = rows.find((row) => row.key === LEGACY_KEY);
-    const core = rows.find((row) => row.key === CORE_KEY);
-    const marker = parseMarker(rows.find((row) => row.key === LAYOUT_KEY)?.value);
-    if (legacy !== undefined) this.lastLegacyUpdateAt = Number(legacy.update_at);
-    if (marker !== null && core !== undefined && (legacy === undefined || legacy.update_at === marker.legacyUpdateAt)) {
-      this.state = await this.loadEntityLayout(core.value as Partial<StoreState>);
-      this.mirrorDirty = legacy === undefined;
-    } else if (legacy === undefined) {
-      if (this.readOnly) throw new Error('Read-only preflight requires an existing RuntimeState row');
-      if (core !== undefined) throw new Error('RuntimeState has a core document but no layout marker; preserve the database and inspect it before starting');
-      this.state = createEmptyState();
-      await this.migrate(this.state, null);
-    } else {
-      // Not migrated yet, or an earlier release wrote `default` after the last mirror: it is authoritative.
-      this.state = hydrateState(legacy.value as Partial<StoreState>);
-      if (this.readOnly) this.register(this.state);
-      else await this.migrate(this.state, legacy.update_at);
+    // A migration re-checks the rows under its lock; if another start changed them meanwhile, decide again.
+    for (let attempt = 0; ; attempt += 1) {
+      const { legacy, core, marker } = await readLayoutRows(this.prisma);
+      if (legacy !== undefined) this.lastLegacyUpdateAt = Math.max(this.lastLegacyUpdateAt, Number(legacy.update_at));
+      if (core !== undefined && layoutCurrent(legacy, core, marker)) {
+        this.state = await this.loadEntityLayout(core.value as Partial<StoreState>);
+        // The rows may be newer than the mirror (a stop without a clean shutdown): rewrite it at the
+        // next mirror or shutdown even if nothing is written in this run.
+        this.mirrorDirty = !this.readOnly;
+        break;
+      }
+      if (legacy === undefined) {
+        if (this.readOnly) throw new Error('Read-only preflight requires an existing RuntimeState row');
+        if (core !== undefined) throw new Error('RuntimeState has a core document but no layout marker; preserve the database and inspect it before starting');
+      }
+      if (this.readOnly && legacy !== undefined) {
+        // Not migrated yet, or an earlier release wrote `default` after the last mirror: it is authoritative.
+        this.state = hydrateState(legacy.value as Partial<StoreState>);
+        this.register(this.state);
+        break;
+      }
+      const state = legacy === undefined ? createEmptyState() : hydrateState(legacy.value as Partial<StoreState>);
+      if (await this.migrate(state, legacy?.update_at ?? null)) {
+        this.state = state;
+        break;
+      }
+      if (attempt >= 2) throw new Error('RuntimeState kept changing during the layout migration; another writer may be running');
     }
     if (!this.readOnly && this.mirrorSeconds > 0) {
       this.mirrorTimer = setInterval(() => {
@@ -318,6 +326,8 @@ export class PostgresStore {
 
   public async write<T>(writer: (state: StoreState) => T): Promise<T> {
     if (this.readOnly) throw new Error('Writes are disabled in preflight mode');
+    // After close began, a write could reach the rows but miss the final mirror.
+    if (this.closing) throw new Error('The store is closing; no further writes are accepted');
     const operation = this.writeQueue.then(async () => {
       if (this.persistenceHeld) throw new Error('Runtime persistence is uncertain; no subsequent writes are permitted');
       const current = this.state;
@@ -355,9 +365,17 @@ export class PostgresStore {
   public async close(): Promise<void> {
     if (this.mirrorTimer !== null) clearInterval(this.mirrorTimer);
     this.mirrorTimer = null;
-    await this.writeQueue;
-    try {
+    this.closing = true;
+    // The final mirror runs in the write queue, after every write accepted before close began.
+    const final = this.writeQueue.then(async () => {
       if (!this.readOnly && !this.persistenceHeld && this.mirrorDirty) await this.mirror();
+    });
+    this.writeQueue = final.then(
+      () => undefined,
+      () => undefined
+    );
+    try {
+      await final;
     } finally {
       await this.prisma.$disconnect();
     }
@@ -403,7 +421,7 @@ export class PostgresStore {
    * left as it was (the marker names its `update_at`), so an earlier release started on this
    * database instead still reads the same data.
    */
-  private async migrate(state: StoreState, legacyUpdateAt: string | null): Promise<void> {
+  private async migrate(state: StoreState, legacyUpdateAt: string | null): Promise<boolean> {
     const plans: EntityPlan[] = ENTITY_COLLECTIONS.map((collection) => {
       const used = new Set<string>();
       return { collection, upserts: state[collection].map((element, position) => ({ id: uniqueKey(element, used, position), ord: position, value: element })), deletes: [] };
@@ -411,18 +429,24 @@ export class PostgresStore {
     const now = nowMs();
     const updateAt = legacyUpdateAt === null ? Math.max(now, this.lastLegacyUpdateAt + 1) : null;
     const marker: LayoutMarker = { layout: 2, legacyUpdateAt: legacyUpdateAt ?? String(updateAt), migratedAt: now, mirroredAt: updateAt ?? 0 };
-    await this.prisma.$transaction(async (tx) => {
+    const migrated = await this.prisma.$transaction(async (tx) => {
       await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(${String(MIGRATION_LOCK)})`);
+      // Decide again under the lock: another start may have migrated, or an earlier release written `default`.
+      const current = await readLayoutRows(tx);
+      if (layoutCurrent(current.legacy, current.core, current.marker) || (current.legacy?.update_at ?? null) !== legacyUpdateAt) return false;
       await tx.$executeRawUnsafe('DELETE FROM "RuntimeEntity"');
       for (const plan of plans) await upsertRows(tx, plan.collection, plan.upserts);
       await tx.$executeRawUnsafe(UPSERT_STATE_SQL, CORE_KEY, JSON.stringify(coreDocument(state)), now);
       if (updateAt !== null) await tx.$executeRawUnsafe(UPSERT_STATE_SQL, LEGACY_KEY, JSON.stringify(state), updateAt);
       await tx.$executeRawUnsafe(UPSERT_STATE_SQL, LAYOUT_KEY, JSON.stringify(marker), now);
+      return true;
     }, { timeout: 600_000, maxWait: 30_000 });
+    if (!migrated) return false;
     if (updateAt !== null) this.lastLegacyUpdateAt = updateAt;
     for (const plan of plans) applyPlan(this.index(plan.collection), plan);
     markEntities(state);
     this.mirrorDirty = false;
+    return true;
   }
 
   private async loadEntityLayout(core: Partial<StoreState>): Promise<StoreState> {
@@ -505,6 +529,24 @@ async function upsertRows(tx: RawExecutor, collection: string, rows: readonly { 
     );
   }
   return bytes;
+}
+
+type RawQuerier = { $queryRawUnsafe: <T>(query: string, ...values: unknown[]) => Promise<T> };
+
+async function readLayoutRows(client: RawQuerier): Promise<{ legacy: RuntimeStateRow | undefined; core: RuntimeStateRow | undefined; marker: LayoutMarker | null }> {
+  const rows = await client.$queryRawUnsafe<RuntimeStateRow[]>(
+    'SELECT "key", "value", "update_at"::text AS "update_at" FROM "RuntimeState" WHERE "key" IN ($1, $2, $3)', LEGACY_KEY, CORE_KEY, LAYOUT_KEY
+  );
+  return {
+    legacy: rows.find((row) => row.key === LEGACY_KEY),
+    core: rows.find((row) => row.key === CORE_KEY),
+    marker: parseMarker(rows.find((row) => row.key === LAYOUT_KEY)?.value)
+  };
+}
+
+/** The rows are authoritative: migrated, and `default` unchanged since this layout last wrote or read it. */
+function layoutCurrent(legacy: RuntimeStateRow | undefined, core: RuntimeStateRow | undefined, marker: LayoutMarker | null): boolean {
+  return marker !== null && core !== undefined && (legacy === undefined || legacy.update_at === marker.legacyUpdateAt);
 }
 
 function parseMarker(value: unknown): LayoutMarker | null {
