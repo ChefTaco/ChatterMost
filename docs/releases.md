@@ -15,7 +15,15 @@ publish a new version only for an intentional distribution change. Client and
 Hermes instructions live in the [client guide](clients.md),
 [Hermes guide](hermes-compatibility.md) and [agent runbook](../AGENTS.md#installation-runbook-for-agents).
 
-## Unreleased
+## Changes in 0.12.0
+
+Released 2026-11-29. **Check free disk before upgrading:** at its first start
+0.12.0 moves the message history into per-entity rows and keeps the old document
+as a mirror, so the database grows by about the size of its current state (see
+the upgrade notes). 0.12.0 upgrades from 0.11.0, 0.10.0 and the 0.9.0 stepping
+stone; installations on 0.8.0 upgrade to 0.9.0 first. It adds the expansion-only
+migration `202611280000_runtime_entity`; `schema_generation` stays 1, so
+`rollback` to 0.11.0, 0.10.0 or 0.9.0 is compatible.
 
 - **Unread and mention counts per member.** Each published post now updates the
   channel members' read state the way Mattermost does: the author has read the
@@ -53,14 +61,39 @@ Hermes instructions live in the [client guide](clients.md),
   shutdown and every `LEGACY_STATE_MIRROR_SECONDS` (default 300), so `rollback` to
   0.9.0-0.11.0 keeps the messages written since the upgrade. A start after an
   earlier release wrote `default` migrates from it again. See the
-  [upgrade notes](upgrading.md#unreleased-history-moves-into-per-entity-rows).
-  The lifecycle proof for the next release must exercise this path (migration,
-  rollback with post-upgrade writes, re-upgrade, restore) on both architectures.
+  [upgrade notes](upgrading.md#upgrading-to-0120-moves-history-into-per-entity-rows).
+  The release lifecycle proof exercises this path (migration, rollback with
+  post-upgrade writes, re-upgrade, restore) on both architectures.
 - **Manager: `start` after a rollback.** When the recorded schema is newer than the
   selected release's own (a rollback across a release that added a migration), `start`
   validates it with the newest verified validator instead of running the selected
   release's migrator, which refuses a lineage it does not know. The lifecycle proof
   gains `start_after_rollback`.
+
+### Upgrade notes for 0.12.0
+
+- **Check free disk before upgrading.** At its first start 0.12.0 copies the
+  history out of the `default` document into rows, in one transaction, before it
+  reports ready, and leaves `default` in place as a mirror. Keep at least twice the
+  size of the backup's `database.dump` free, plus the usual backup space. Startup
+  takes longer on a large installation (about 10 seconds for 100,000 posts on a CI
+  runner); an interrupted first start keeps nothing and migrates again next time.
+- **Rollback keeps new messages.** `rollback` drains the application, which writes
+  the mirror, so 0.11.0, 0.10.0 or 0.9.0 starts with everything written since the
+  upgrade. If 0.12.0 had not stopped cleanly the rollback stops and the manager
+  restarts 0.12.0; run `rollback` again once `status` shows it ready. After a
+  rollback, `start` uses the installed 0.12.0 manager's validator. Leave
+  `LEGACY_STATE_MIRROR_SECONDS` at its default (300) unless the periodic rewrite
+  costs too much. See the
+  [upgrade guide](upgrading.md#upgrading-to-0120-moves-history-into-per-entity-rows).
+- **Unread counts start with this release.** Mentions made earlier are not
+  counted, and members who never viewed a channel through a client that marks it
+  viewed see its whole history as unread until they open it.
+- **Upgrade from 0.11.0, 0.10.0 or 0.9.0.** Installations on 0.8.0 upgrade to the
+  0.9.0 stepping stone first. An upgrade from 0.10.0 or 0.9.0 also takes the 0.11.0
+  changes (check `TRUSTED_PROXIES` first), and one from 0.9.0 the 0.10.0 changes
+  (scrypt for new password hashes); read their upgrade notes below.
+- No settings change is required.
 
 ## Changes in 0.11.0
 
@@ -445,8 +478,8 @@ database migration was added. Publication does not alter an installed release.
 
 | Artifact | Meaning |
 | --- | --- |
-| `ghcr.io/cheftaco/chattermost:0.11.0` | Multi-architecture application image |
-| `ghcr.io/cheftaco/chattermost-migrator:0.11.0` | Matching one-off migrator |
+| `ghcr.io/cheftaco/chattermost:0.12.0` | Multi-architecture application image |
+| `ghcr.io/cheftaco/chattermost-migrator:0.12.0` | Matching one-off migrator |
 | `VERSION-amd64`, `VERSION-arm64` image tags | Native build outputs; may exist before all release checks finish |
 | `chattermost-VERSION.tar.gz` | Allowlisted bundle: manager, Compose, manifest, installation README, Apache license and notice |
 | `release.json` | Exact app/migrator/infrastructure digests, source revision, schema/lineage, platforms and permitted upgrade sources |
@@ -454,8 +487,8 @@ database migration was added. Publication does not alter an installed release.
 | `scan-*.json`, `lifecycle-proof-*.json` | Filtered vulnerability findings and sanitized native lifecycle evidence |
 
 Install a completed [GitHub release](https://github.com/ChefTaco/ChatterMost/releases),
-not a candidate architecture tag. The latest lifecycle release is 0.11.0;
-0.10.0 and 0.9.0, the stepping stone, are its tested upgrade sources. The application has one writer
+not a candidate architecture tag. The latest lifecycle release is 0.12.0;
+0.11.0, 0.10.0 and 0.9.0, the stepping stone, are its tested upgrade sources. The application has one writer
 and local WebSocket fanout. Both supported Linux architectures execute on native
 CI runners; there is no claim of emulated execution as native proof.
 
@@ -553,7 +586,7 @@ A successful push is not installation proof. Dispatch the public verification
 workflow for the exact completed release:
 
 ```bash
-gh workflow run verify-public-release.yml --ref main -f version=0.11.0
+gh workflow run verify-public-release.yml --ref main -f version=0.12.0
 ```
 
 Substitute the newly published version. Check both native fresh-install jobs,
@@ -570,7 +603,7 @@ Review the public manifest/digests and per-architecture SBOM/provenance, verify
 all downloaded checksums, and verify the archive and checksum publisher identities:
 
 ```bash
-gh attestation verify chattermost-0.11.0.tar.gz --repo ChefTaco/ChatterMost --signer-workflow ChefTaco/ChatterMost/.github/workflows/release.yml
+gh attestation verify chattermost-0.12.0.tar.gz --repo ChefTaco/ChatterMost --signer-workflow ChefTaco/ChatterMost/.github/workflows/release.yml
 gh attestation verify SHA256SUMS --repo ChefTaco/ChatterMost --signer-workflow ChefTaco/ChatterMost/.github/workflows/release.yml
 ```
 
