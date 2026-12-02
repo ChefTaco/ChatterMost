@@ -1,6 +1,6 @@
 {
   "name": "chattermost",
-  "version": "0.12.0",
+  "version": "0.12.1",
   "private": true,
   "type": "module",
   "description": "Mattermost-compatible supervised chat facade for Hermes Agent and web users.",
@@ -42,7 +42,7 @@
     "pgsql-parser": "^18.1.1",
     "redis": "^4.7.0",
     "undici": "^7.29.0",
-    "ws": "^8.18.3",
+    "ws": "^8.23.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -65,7 +65,7 @@
     "deepmerge-ts": "^8.0.2",
     "effect": "3.22.1",
     "postcss": "^8.5.18",
-    "minimatch": "11.0.3"
+    "minimatch": "11.0.9"
   },
   "license": "Apache-2.0"
 }
