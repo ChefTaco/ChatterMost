@@ -15,20 +15,34 @@ publish a new version only for an intentional distribution change. Client and
 Hermes instructions live in the [client guide](clients.md),
 [Hermes guide](hermes-compatibility.md) and [agent runbook](../AGENTS.md#installation-runbook-for-agents).
 
-## Changes in 0.12.1
+## Changes in 0.12.2
 
-Released 2026-12-02. A security patch release with no data, schema or settings
-change: it adds no migration, `schema_generation` stays 1, and `rollback` to 0.12.0,
-0.11.0, 0.10.0 or 0.9.0 is compatible. 0.12.1 upgrades from 0.12.0, 0.11.0, 0.10.0
-and the 0.9.0 stepping stone; installations on 0.8.0 upgrade to 0.9.0 first. An
-upgrade from 0.11.0 or earlier also takes the 0.12.0 changes, so check free disk
-first (see the [0.12.0 upgrade notes](#upgrade-notes-for-0120)).
+Released 2026-12-02. A security and installation-manager patch release with no data,
+schema or settings change: it adds no migration, `schema_generation` stays 1, and
+`rollback` to 0.12.0, 0.11.0, 0.10.0 or 0.9.0 is compatible. 0.12.2 upgrades from
+0.12.0, 0.11.0, 0.10.0 and the 0.9.0 stepping stone; installations on 0.8.0 upgrade to
+0.9.0 first. An upgrade from 0.11.0 or earlier also takes the 0.12.0 changes, so check
+free disk first (see the [0.12.0 upgrade notes](#upgrade-notes-for-0120)).
 
 - **Security: ws 8.23.0 (CVE-2026-140009).** Earlier `ws` releases (8.21.0 shipped
   in 0.12.0) sent automatic pong responses without a bound, so a client could exhaust
   the server's memory. The WebSocket bridge and both images now use `ws` 8.23.0.
+- **A new installation starts.** The 0.12.0 manager's `start` reads the selected
+  release's verification receipt, which `setup` never writes, so the first `start` of an
+  installation set up from the 0.12.0 bundle stopped with `Protected file must be a
+  regular mode-600 file: .verified.json`. The first `start` now verifies the setup copy
+  against the published release, as `upgrade` and `backup` do, and later starts use the
+  receipt. Upgraded installations were not affected. An installation set up from 0.12.0
+  that never started holds no data: remove it (`docker compose down --volumes` with its
+  project) and set it up again from the 0.12.2 bundle.
 - Development tooling only (not in the images): `minimatch` 11.0.9 and
   `cross-spawn` 7.1.2, clearing dependency audit findings in the lint toolchain.
+
+The `v0.12.1` tag exists but 0.12.1 was never published: its release run's published
+0.12.0 baseline proof hit the new-installation `start` failure above, before any
+multi-platform image, bundle or GitHub release was published. Its candidate
+architecture tags are not a release. It is not an installation or upgrade source.
+Release 0.12.2 contains its changes.
 
 ## Changes in 0.12.0
 
@@ -493,8 +507,8 @@ database migration was added. Publication does not alter an installed release.
 
 | Artifact | Meaning |
 | --- | --- |
-| `ghcr.io/cheftaco/chattermost:0.12.1` | Multi-architecture application image |
-| `ghcr.io/cheftaco/chattermost-migrator:0.12.1` | Matching one-off migrator |
+| `ghcr.io/cheftaco/chattermost:0.12.2` | Multi-architecture application image |
+| `ghcr.io/cheftaco/chattermost-migrator:0.12.2` | Matching one-off migrator |
 | `VERSION-amd64`, `VERSION-arm64` image tags | Native build outputs; may exist before all release checks finish |
 | `chattermost-VERSION.tar.gz` | Allowlisted bundle: manager, Compose, manifest, installation README, Apache license and notice |
 | `release.json` | Exact app/migrator/infrastructure digests, source revision, schema/lineage, platforms and permitted upgrade sources |
@@ -502,7 +516,7 @@ database migration was added. Publication does not alter an installed release.
 | `scan-*.json`, `lifecycle-proof-*.json` | Filtered vulnerability findings and sanitized native lifecycle evidence |
 
 Install a completed [GitHub release](https://github.com/ChefTaco/ChatterMost/releases),
-not a candidate architecture tag. The latest lifecycle release is 0.12.1;
+not a candidate architecture tag. The latest lifecycle release is 0.12.2;
 0.12.0, 0.11.0, 0.10.0 and 0.9.0, the stepping stone, are its tested upgrade sources. The application has one writer
 and local WebSocket fanout. Both supported Linux architectures execute on native
 CI runners; there is no claim of emulated execution as native proof.
@@ -601,7 +615,7 @@ A successful push is not installation proof. Dispatch the public verification
 workflow for the exact completed release:
 
 ```bash
-gh workflow run verify-public-release.yml --ref main -f version=0.12.1
+gh workflow run verify-public-release.yml --ref main -f version=0.12.2
 ```
 
 Substitute the newly published version. Check both native fresh-install jobs,

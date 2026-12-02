@@ -157,7 +157,7 @@ def start(root):
     compose(root, 'up', '-d', '--wait', *infrastructure)
     compose(root, 'run', '--rm', 'initialize')
     state = read_state(root)
-    selected = cached_release(root, state['current'])
+    selected = current_release(root, state['current'])
     if selected['schema']['schema_lineage_digest'] == state['schema']['schema_lineage_digest']:
         compose(root, 'run', '--rm', 'migrate')
     else:
@@ -247,6 +247,15 @@ def cached_release(root, version):
         if file.is_symlink() or file_digest(file) != receipt['files'][name]:
             raise RuntimeError('Cached release integrity mismatch')
     return metadata(directory)
+
+
+def current_release(root, version):
+    # setup copies the bundle it runs from without a published-asset receipt. The first start
+    # verifies that copy against the published release, as upgrade and backup do, so a new
+    # installation starts without weakening the receipt's meaning.
+    if (root / 'releases' / version / '.verified.json').exists():
+        return cached_release(root, version)
+    return fetch_release(root, version)
 
 
 def fetch_release(root, version):
