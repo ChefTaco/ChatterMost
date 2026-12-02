@@ -107,7 +107,8 @@ class ManagerTests(unittest.TestCase):
         replaced = {'compose': compose, 'require_schema': lambda _root, schema: calls.append(('require', schema['schema_lineage_digest'])),
                     'validate_schema': lambda _root, schema: calls.append(('validate', schema['schema_lineage_digest'])),
                     'ready': lambda _root, release=None: calls.append(('ready',)),
-                    'cached_release': lambda _root, _version: release}
+                    'cached_release': lambda _root, _version: release,
+                    'current_release': lambda _root, _version: release}
         saved = {name: namespace[name] for name in replaced}
         namespace.update(replaced)
         try:
@@ -128,6 +129,43 @@ class ManagerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'incompatible'):
                 self.module['start'](root)
             self.assertNotIn(('ready',), calls)
+        finally:
+            namespace.update(saved)
+
+    def test_first_start_of_a_new_installation_verifies_its_setup_release(self):
+        root = self.install('first-start')
+        receipt = root / 'releases' / self.version / '.verified.json'
+        self.assertFalse(receipt.exists())
+        archive = (self.work / 'bundle' / f'chattermost-{self.version}.tar.gz').read_bytes()
+        asset = {'name': f'chattermost-{self.version}.tar.gz', 'digest': 'sha256:' + hashlib.sha256(archive).hexdigest(), 'browser_download_url': f'https://github.com/ChefTaco/ChatterMost/releases/download/v{self.version}/chattermost-{self.version}.tar.gz'}
+        release = json.dumps({'tag_name': f'v{self.version}', 'assets': [asset]}).encode()
+        namespace = self.module['start'].__globals__
+        calls = []
+        def compose(_root, *args, capture=False, **_kwargs):
+            calls.append(args)
+            return b'' if capture else None
+        replaced = {'compose': compose, 'require_schema': lambda _root, _schema: calls.append(('require',)),
+                    'ready': lambda _root, release=None: calls.append(('ready',))}
+        saved = {name: namespace[name] for name in replaced}
+        namespace.update(replaced)
+        try:
+            with patch('urllib.request.urlopen', side_effect=[io.BytesIO(release), io.BytesIO(archive)]) as opened:
+                self.module['start'](root)
+            self.assertEqual(opened.call_count, 2)
+            self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+            self.assertIn(('run', '--rm', 'migrate'), calls)
+            self.assertEqual(calls[-1], ('ready',))
+            # Later starts use the verified receipt without the network.
+            calls.clear()
+            with patch('urllib.request.urlopen', side_effect=AssertionError('no download expected')):
+                self.module['start'](root)
+            self.assertEqual(calls[-1], ('ready',))
+            # A release that does not match its published asset is still refused.
+            receipt.unlink()
+            (root / 'releases' / self.version / 'compose.yaml').write_text('tampered')
+            with patch('urllib.request.urlopen', side_effect=[io.BytesIO(release), io.BytesIO(archive)]):
+                with self.assertRaisesRegex(RuntimeError, 'differs from its public archive'):
+                    self.module['start'](root)
         finally:
             namespace.update(saved)
 

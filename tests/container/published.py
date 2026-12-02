@@ -19,6 +19,8 @@ parser.add_argument('version')
 parser.add_argument('--keep', type=Path)
 parser.add_argument('--port', type=int, default=18065)
 args = parser.parse_args()
+# Published releases whose new installations cannot start without a release receipt.
+SETUP_WITHOUT_RECEIPT = {'0.12.0'}
 work = args.keep.resolve() if args.keep else Path(tempfile.mkdtemp(prefix='chattermost-public-'))
 work.mkdir(mode=0o700, parents=True, exist_ok=True)
 root = work / 'installation'
@@ -50,6 +52,11 @@ package = work / prefix
 try:
     subprocess.run([str(package / 'chattermost'), '--directory', str(root), 'setup', '--server-url', f'http://127.0.0.1:{args.port}', '--port', str(args.port)], check=True)
     root_created = True
+    if args.version in SETUP_WITHOUT_RECEIPT:
+        # This published manager's first start requires a receipt that its setup never writes
+        # (fixed in 0.12.2). Verify the setup copy against the published release first, as the
+        # fixed manager's first start does.
+        runpy.run_path(str(root / 'chattermost'), run_name='test_manager')['fetch_release'](root, args.version)
     subprocess.run([str(root / 'chattermost'), '--directory', str(root), 'start'], check=True)
     subprocess.run(['python3', 'tests/container/smoke.py', str(root), 'seed'], check=True)
     manager = runpy.run_path(str(root / 'chattermost'), run_name='test_manager')

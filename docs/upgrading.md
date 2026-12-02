@@ -16,20 +16,20 @@ Keep credentials, backup paths, diagnostics and recovery evidence private.
 | Published Compose 0.9.0 | Published Compose 0.10.0 | Run the verified **0.10.0 manager** with `upgrade 0.10.0` |
 | Published Compose 0.9.0 or 0.10.0 | Published Compose 0.11.0 | Check `TRUSTED_PROXIES`, then run the verified **0.11.0 manager** with `upgrade 0.11.0` |
 | Published Compose 0.9.0, 0.10.0 or 0.11.0 | Published Compose 0.12.0 | Check free disk (and `TRUSTED_PROXIES` from 0.9.0 or 0.10.0), then run the verified **0.12.0 manager** with `upgrade 0.12.0` |
-| Published Compose 0.9.0, 0.10.0, 0.11.0 or 0.12.0 | Published Compose 0.12.1 | From 0.11.0 or earlier check free disk (and `TRUSTED_PROXIES` from 0.9.0 or 0.10.0), then run the verified **0.12.1 manager** with `upgrade 0.12.1` |
+| Published Compose 0.9.0, 0.10.0, 0.11.0 or 0.12.0 | Published Compose 0.12.2 | From 0.11.0 or earlier check free disk (and `TRUSTED_PROXIES` from 0.9.0 or 0.10.0), then run the verified **0.12.2 manager** with `upgrade 0.12.2` |
 | Compose 0.3.2 to 0.7.2 | A release after 0.8.0 | Upgrade to the **0.8.0 stepping stone** first, then to the target |
 | Compose 0.8.0 | A release after 0.9.0 | Upgrade to the **0.9.0 stepping stone** first, then to the target |
-| Compose 0.12.1 | Same version | No upgrade required; `start` checks/starts the selected release |
-| Compose 0.9.0, 0.10.0, 0.11.0, 0.12.0 or 0.12.1 | A future release | Only when that published target explicitly lists the installed version in `release.json` → `upgrade_from` and the path has release-test coverage |
+| Compose 0.12.2 | Same version | No upgrade required; `start` checks/starts the selected release |
+| Compose 0.9.0, 0.10.0, 0.11.0, 0.12.0 or 0.12.2 | A future release | Only when that published target explicitly lists the installed version in `release.json` → `upgrade_from` and the path has release-test coverage |
 | Compose with a recorded previous release | That previous release | `rollback`, only when generation, lineage and actual schema checks permit it |
 | Native SSH/systemd | Compatible newer native release | Verified backup, then the native staged migration/preflight/activation transaction |
 | Native SSH/systemd or JSON store | Compose | Separate authorized migration; not an ordinary version upgrade or a cross-installation `restore` |
 
-The current published release is **0.12.1**. Its reviewed `upgrade_from` list contains
+The current published release is **0.12.2**. Its reviewed `upgrade_from` list contains
 **0.9.0**, **0.10.0**, **0.11.0** and **0.12.0**. An installation on 0.8.0 must first upgrade to the 0.9.0 stepping
 stone, an installation on 0.3.2 to 0.7.2 to the 0.8.0 stepping stone and then 0.9.0,
 and an older 0.2.3 installation must first upgrade to the historical 0.3.2 release
-using its verified manager; a direct 0.8.0 → 0.12.1, 0.7.2 → 0.12.1 or 0.2.3 → 0.12.1
+using its verified manager; a direct 0.8.0 → 0.12.2, 0.7.2 → 0.12.2 or 0.2.3 → 0.12.2
 path is unsupported.
 The `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.6.2` and `v0.6.3` tags were never published as releases and are not upgrade targets.
 Do not infer a path from version ordering, source tags or the presence
@@ -56,7 +56,7 @@ history ([storage scaling](development.md#storage-scaling)). Its migration only 
 that table and an index; `schema_generation` stays 1, so the manager's `rollback`
 to 0.9.0, 0.10.0 or 0.11.0 stays permitted. 0.12.0 upgrades from 0.11.0, 0.10.0 and the
 0.9.0 stepping stone; an upgrade from 0.10.0 or 0.9.0 also takes the 0.11.0 changes below
-(check `TRUSTED_PROXIES` first). 0.12.1 makes the same move when upgraded to from 0.11.0 or
+(check `TRUSTED_PROXIES` first). 0.12.2 makes the same move when upgraded to from 0.11.0 or
 earlier; from 0.12.0 it changes no data. See the [0.12.0 upgrade notes](releases.md#upgrade-notes-for-0120).
 
 **What happens at the upgrade.** The manager applies the migration as usual. At
@@ -185,11 +185,11 @@ editing the mounted file alone does not reload the running process.
 2. Review the target's `upgrade_from`, infrastructure image digests and schema
    contract. Verify the current `status`, and take a backup with the new manager.
    Plan a brief interruption: backup drains the app and resumes it afterward if
-   it was running. In this example, both commands use the downloaded 0.12.1 tool:
+   it was running. In this example, both commands use the downloaded 0.12.2 tool:
 
    ```bash
-   ./chattermost-0.12.1/chattermost --directory /srv/chattermost status
-   ./chattermost-0.12.1/chattermost --directory /srv/chattermost backup
+   ./chattermost-0.12.2/chattermost --directory /srv/chattermost status
+   ./chattermost-0.12.2/chattermost --directory /srv/chattermost backup
    ```
 
    Save the printed backup path privately, copy the complete backup off-host and
@@ -200,11 +200,11 @@ editing the mounted file alone does not reload the running process.
 3. Request the exact version:
 
    ```bash
-   ./chattermost-0.12.1/chattermost --directory /srv/chattermost upgrade 0.12.1
+   ./chattermost-0.12.2/chattermost --directory /srv/chattermost upgrade 0.12.2
    /srv/chattermost/chattermost --directory /srv/chattermost status
    ```
 
-   The example assumes the download directory contains `chattermost-0.12.1/`;
+   The example assumes the download directory contains `chattermost-0.12.2/`;
    do not run it from inside that extracted directory with the same relative path.
    After a successful upgrade, the manager is installed at the installation root.
 4. Check public HTTPS ping/client configuration against the selected manifest's
