@@ -686,10 +686,10 @@ export class UserService {
     if (actor.id !== userId && !isAdmin(actor)) {
       throw forbidden();
     }
-    // Anyone changing their own password must prove knowledge of the current one, so a stolen
-    // or riding session cannot silently take over the account. That includes a system admin,
-    // whose account is worth the most. An admin resetting another account stays exempt.
-    if (actor.id === userId) {
+    // A non-admin changing their own password must prove knowledge of the
+    // current password, so a stolen or riding session cannot silently take
+    // over the account. Admin-initiated resets remain exempt.
+    if (actor.id === userId && !isAdmin(actor)) {
       const current = this.findById(userId);
       if (current === null) {
         throw notFound('User');

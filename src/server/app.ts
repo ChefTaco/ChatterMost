@@ -1599,9 +1599,7 @@ export async function createServerApp(env: AppEnv, options: ServerAppOptions = {
   app.post('/admin/users/:id/reset-password', async (c) => {
     const auth = await requireAuth(c, services);
     const body = await readJson(c, PasswordSchema);
-    // Resetting another account needs no current password. On the admin's own account this is a
-    // password change, which the service refuses without the current one.
-    await services.users.changePassword(c.req.param('id'), body.new_password, auth.user, body.current_password, auth.sessionId);
+    await services.users.changePassword(c.req.param('id'), body.new_password, auth.user, undefined, auth.sessionId);
     return c.json(ok());
   });
   app.get('/admin/users/:id/export', async (c) => {

@@ -109,14 +109,6 @@ Hermes instructions live in the [client guide](clients.md),
   unenforced and now say so ("note, not enforced") above and on each control: an agent
   registry entry is not linked to an account, and enforcing values saved while they did
   nothing could stop bots that work today.
-- **Security: a system admin needs the current password to change their own.**
-  `PUT /api/v4/users/{user_id}/password` and `POST /admin/users/{id}/reset-password`
-  let a system admin replace their own password with only a session, so a stolen
-  admin session could take the account over. Both now answer `401` unless
-  `current_password` is correct when the target is the caller's own account, as they
-  already did for other members. An admin resetting another account is unchanged. The
-  Users panel asks for "Your current password" on the admin's own row. See the upgrade
-  notes.
 - **Security: stored preferences are capped at 1 MiB per account.** An account could
   store about 40 MB of preferences (2,000 entries of 20,000 characters), all held in
   the shared runtime state. A write that would take an account's preferences (category,
@@ -163,12 +155,6 @@ Hermes instructions live in the [client guide](clients.md),
   channel header or purpose. Installations in the default audit-only mode see no change.
 - **Check System → File upload before upgrading.** If it was ever switched off, uploads
   kept working until now and stop with this release. Switch it on to keep them.
-- **Administrators who do not know their own native password.** An administrator
-  account provisioned by the suite gets a random native password that nobody knows, and
-  could until now set one from a signed-in session. After the upgrade such an
-  administrator asks another system admin (for example the configured `ADMIN_USERNAME`
-  account) to reset it. Scripts and other admin clients that change the calling admin's
-  own password must send `current_password`.
 - With `ENABLE_DISTRIBUTED_RATE_LIMIT=true` the sign-in counters live in Redis under
   `chattermost:sign-in:*` keys (digests only). Counters of the previous scheme expire on
   their own within a minute.
