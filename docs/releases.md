@@ -133,6 +133,14 @@ changes, so check `TRUSTED_PROXIES` and free disk first (see the
   holding a /64 got a fresh budget for every address it used. They now key on the /64
   network; IPv4 clients are unchanged. Several IPv6 clients in one /64 (one household or
   one host's containers) now share those budgets.
+- **Security: the identity provider's key set is read with a size limit.** With Oathweave
+  sign-in configured, the verifier fetched `OATHWEAVE_JWKS_URL` and read whatever answered
+  there in full, so that endpoint could make the server hold a body of any size.
+  `@hivemagnus/hive-common` 0.12.1 (from 0.11.1) reads at most 256 KiB and checks that the
+  answer is a key set before using it. A larger or malformed answer refuses the session with
+  the same Mattermost-shaped `401` as an unreachable identity provider. A token whose `act`
+  (delegation) claim is malformed is refused too; Oathweave never issues one. No setting
+  changes, and installations without Oathweave sign-in are unaffected.
 
 ### Upgrade notes for 0.13.0
 

@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JsonStore } from '../../src/server/store.js';
-import { configuredBrowserOrigins } from '../../src/server/oathweave.js';
+import { configuredBrowserOrigins, createChatVerifier } from '../../src/server/oathweave.js';
 import { beforeAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { createTestServer, login } from './helpers.js';
@@ -139,6 +139,120 @@ describe('Oathweave chat sessions', () => {
       (await server.app.request('/api/v4/users/me', { headers: { Cookie: cookie } })).status
     ).toBe(401);
     expect(server.services.sessions.authenticateToken(nativeToken)).not.toBeNull();
+    await server.abuseControl.close();
+    await server.store.close();
+  });
+  it('refuses a key set answer that is too large or is not a key set with the same 401, and accepts a valid one', async () => {
+    const issuer = 'https://identity.example.test';
+    const settings = {
+      SERVER_URL: 'https://chat.example.test',
+      OATHWEAVE_ISSUER: issuer,
+      OATHWEAVE_JWKS_URL: `${issuer}/jwks`,
+      OATHWEAVE_USERINFO_URL: `${issuer}/userinfo`,
+      OATHWEAVE_BROWSER_ORIGINS_JSON: '["https://console.example.test"]'
+    };
+    const server = await createTestServer(settings);
+    const user = await server.services.users.createUser({
+      username: 'alice',
+      email: 'alice@example.test',
+      password: 'SyntheticPassword123!',
+      role: 'system_user',
+      actorUserId: null
+    });
+    const env = loadEnv({
+      enforceFileMode: false,
+      overrides: {
+        NODE_ENV: 'test',
+        ENABLE_DEV_DEFAULTS: 'true',
+        COOKIE_SECRET: 'test-cookie-secret-with-enough-entropy',
+        ...settings,
+        OATHWEAVE_CHAT_IDENTITIES_JSON: JSON.stringify([
+          { issuer, subject: 'fake-subject', localUserId: user.id }
+        ])
+      }
+    });
+    const jwk = { ...(await exportJWK(keys.publicKey)), kid: 'test' };
+    const resourceToken = await new SignJWT({
+      actorType: 'USER',
+      sessionId: 'fake-session',
+      clientId: 'hivexui-chattermost',
+      roles: ['SUPER_ADMIN'],
+      permissions: ['chattermost:session']
+    })
+      .setProtectedHeader({ alg: 'RS256', kid: 'test' })
+      .setSubject('fake-subject')
+      .setIssuer(issuer)
+      .setAudience('chattermost')
+      .setJti('fake-jti')
+      .setIssuedAt()
+      .setExpirationTime('5m')
+      .sign(keys.privateKey);
+    const answers = {
+      valid: () => Response.json({ keys: [jwk] }),
+      // Valid JSON holding the real key: only its size (over 256 KiB) makes it unacceptable.
+      oversized: () => Response.json({ keys: [jwk], padding: 'x'.repeat(262_145) }),
+      'not a key set': () => Response.json({ keys: 'synthetic' }),
+      'not JSON': () =>
+        new Response('<html>synthetic sign-in page</html>', {
+          headers: { 'content-type': 'text/html' }
+        })
+    } satisfies Record<string, () => Response>;
+    /** A session service whose verifier fetches its key set from an identity provider answering `name`. */
+    const exchangeWith = async (name: keyof typeof answers) => {
+      let jwksRequests = 0;
+      const provider = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+        if ((input instanceof Request ? input.url : input.toString()).endsWith('/jwks')) {
+          jwksRequests += 1;
+          return answers[name]();
+        }
+        return Response.json({ sub: 'fake-subject' });
+      });
+      vi.stubGlobal('fetch', provider);
+      server.services.sessions = new SessionService(server.store, env, server.services.auditLog);
+      const response = await server.app.request('/api/v4/auth/oathweave/session', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer ' + resourceToken,
+          Origin: 'https://console.example.test'
+        }
+      });
+      // The verifier itself reports the outage; the API keeps its documented Mattermost-shaped 401.
+      const reason = await createChatVerifier({
+        issuer,
+        jwksUrl: settings.OATHWEAVE_JWKS_URL,
+        userinfoUrl: settings.OATHWEAVE_USERINFO_URL,
+        fetch: provider
+      })(resourceToken).then(
+        () => 'accepted',
+        (error: unknown) => (error as { reason?: string }).reason
+      );
+      return { response, reason, jwksRequests };
+    };
+    const accepted = await exchangeWith('valid');
+    expect(accepted.response.status).toBe(200);
+    expect(accepted.reason).toBe('accepted');
+    for (const name of ['oversized', 'not a key set', 'not JSON'] as const) {
+      const { response, reason, jwksRequests } = await exchangeWith(name);
+      expect(response.status, name).toBe(401);
+      const body = (await response.json()) as { status_code?: unknown; detailed_error?: unknown };
+      expect(Object.keys(body).sort(), name).toEqual([
+        'detailed_error',
+        'id',
+        'message',
+        'request_id',
+        'status_code'
+      ]);
+      expect(body.status_code, name).toBe(401);
+      expect(body.detailed_error, name).toBe('');
+      expect(response.headers.get('set-cookie'), name).toBeNull();
+      expect(reason, name).toBe('jwks_unavailable');
+      expect(jwksRequests, name).toBeGreaterThan(0);
+    }
+    expect(
+      server.store.read(
+        (state) => state.sessions.filter((session) => session.userId === user.id).length
+      )
+    ).toBe(1);
     await server.abuseControl.close();
     await server.store.close();
   });
