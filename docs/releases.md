@@ -36,6 +36,12 @@ Hermes instructions live in the [client guide](clients.md),
   text that an author had edited out stayed readable. Other members now get `403`, as
   the upstream server answers for a post that is not the caller's own; the author and
   system admins read it as before.
+- **Security: stored preferences are capped at 1 MiB per account.** An account could
+  store about 40 MB of preferences (2,000 entries of 20,000 characters), all held in
+  the shared runtime state. A write that would take an account's preferences (category,
+  name and value text together) past 1 MiB is refused with `400`; official clients
+  store a few kilobytes. An account that already holds more keeps it, and can replace
+  or delete entries but not grow.
 - **Security: IPv6 clients are budgeted by /64.** The per-address request budgets, the
   WebSocket handshake budget and the per-address open-socket ceiling
   (`WEBSOCKET_MAX_CONNECTIONS_PER_SOURCE`) keyed on the full IPv6 address, so a host

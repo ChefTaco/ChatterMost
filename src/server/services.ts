@@ -74,6 +74,15 @@ export type UploadInput = {
 const allowedUploadMimeTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'text/plain']);
 const auditOutboxRetention = 2000;
 const MAX_PREFERENCES_PER_USER = 2000;
+/**
+ * The most one account's preferences may hold in total (category, name and value text). Official
+ * clients store a few kilobytes of themes, sidebar state and flags, far below this.
+ */
+export const MAX_PREFERENCE_BYTES_PER_USER = 1024 * 1024;
+
+function preferenceBytes(preference: Pick<PreferenceRecord, 'category' | 'name' | 'value'>): number {
+  return Buffer.byteLength(preference.category) + Buffer.byteLength(preference.name) + Buffer.byteLength(preference.value);
+}
 
 export const HERMES_GATEWAY_COMMANDS = [
   { trigger: 'help', description: 'Show available Hermes commands', hint: '' },
@@ -2959,6 +2968,19 @@ export class PreferenceService {
       const known = new Set(state.preferences.filter((candidate) => candidate.userId === userId).map((candidate) => `${candidate.category}\u0000${candidate.name}`));
       for (const preference of preferences) known.add(`${preference.category}\u0000${preference.name}`);
       if (known.size > MAX_PREFERENCES_PER_USER) throw badRequest('Too many stored preferences');
+      // Later entries for the same key win, as they do below. An account already over the limit
+      // may still shrink or replace what it holds; it cannot grow further.
+      const incoming = new Map(preferences.map((preference) => [`${preference.category}\u0000${preference.name}`, preference]));
+      let storedBytes = 0;
+      let nextBytes = 0;
+      for (const candidate of state.preferences) {
+        if (candidate.userId !== userId) continue;
+        const bytes = preferenceBytes(candidate);
+        storedBytes += bytes;
+        if (!incoming.has(`${candidate.category}\u0000${candidate.name}`)) nextBytes += bytes;
+      }
+      for (const preference of incoming.values()) nextBytes += preferenceBytes(preference);
+      if (nextBytes > MAX_PREFERENCE_BYTES_PER_USER && nextBytes > storedBytes) throw badRequest('Stored preferences are too large');
       for (const preference of preferences) {
         const existing = state.preferences.find((candidate) => candidate.userId === userId && candidate.category === preference.category && candidate.name === preference.name);
         if (existing === undefined) {
