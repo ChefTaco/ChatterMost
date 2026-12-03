@@ -15,7 +15,19 @@ publish a new version only for an intentional distribution change. Client and
 Hermes instructions live in the [client guide](clients.md),
 [Hermes guide](hermes-compatibility.md) and [agent runbook](../AGENTS.md#installation-runbook-for-agents).
 
-## Unreleased
+## Changes in 0.13.0
+
+Released 2026-12-03. **Read the upgrade notes before upgrading:** sign-in limits change
+meaning, the File upload switch is enforced, channel names become unique per team and
+supervision screens more. A security release with one new supervision option that is off
+by default. It adds no migration and no setting, `schema_generation` stays 1, and
+`rollback` to 0.12.3, 0.12.2, 0.12.0 or 0.9.0 is compatible: an earlier release ignores
+the default-channel mark and finds default channels by name again. 0.13.0 upgrades from
+0.12.3, 0.12.2, 0.12.0 and the 0.9.0 stepping stone; installations on 0.11.0 upgrade to
+0.12.3 first, installations on 0.10.0 upgrade to 0.12.2 first, and installations on 0.8.0
+upgrade to 0.9.0 first. An upgrade from 0.9.0 also takes the 0.10.0, 0.11.0 and 0.12.0
+changes, so check `TRUSTED_PROXIES` and free disk first (see the
+[0.11.0](#upgrade-notes-for-0110) and [0.12.0 upgrade notes](#upgrade-notes-for-0120)).
 
 - **Security: sign-in throttling can no longer lock an account out.** Every sign-in
   attempt, right or wrong and from any address, was counted against the account before
@@ -122,7 +134,7 @@ Hermes instructions live in the [client guide](clients.md),
   network; IPv4 clients are unchanged. Several IPv6 clients in one /64 (one household or
   one host's containers) now share those budgets.
 
-### Upgrade notes for the unreleased changes
+### Upgrade notes for 0.13.0
 
 - **Sign-in limits changed meaning; the settings keep their names and defaults.**
   `RATE_LIMIT_LOGIN_ACCOUNT_MAX` was sign-in attempts per account per minute from all
@@ -665,8 +677,8 @@ database migration was added. Publication does not alter an installed release.
 
 | Artifact | Meaning |
 | --- | --- |
-| `ghcr.io/cheftaco/chattermost:0.12.3` | Multi-architecture application image |
-| `ghcr.io/cheftaco/chattermost-migrator:0.12.3` | Matching one-off migrator |
+| `ghcr.io/cheftaco/chattermost:0.13.0` | Multi-architecture application image |
+| `ghcr.io/cheftaco/chattermost-migrator:0.13.0` | Matching one-off migrator |
 | `VERSION-amd64`, `VERSION-arm64` image tags | Native build outputs; may exist before all release checks finish |
 | `chattermost-VERSION.tar.gz` | Allowlisted bundle: manager, Compose, manifest, installation README, Apache license and notice |
 | `release.json` | Exact app/migrator/infrastructure digests, source revision, schema/lineage, platforms and permitted upgrade sources |
@@ -674,8 +686,8 @@ database migration was added. Publication does not alter an installed release.
 | `scan-*.json`, `lifecycle-proof-*.json` | Filtered vulnerability findings and sanitized native lifecycle evidence |
 
 Install a completed [GitHub release](https://github.com/ChefTaco/ChatterMost/releases),
-not a candidate architecture tag. The latest lifecycle release is 0.12.3;
-0.12.2, 0.12.0, 0.11.0 and 0.9.0, the stepping stone, are its tested upgrade sources. The application has one writer
+not a candidate architecture tag. The latest lifecycle release is 0.13.0;
+0.12.3, 0.12.2, 0.12.0 and 0.9.0, the stepping stone, are its tested upgrade sources. The application has one writer
 and local WebSocket fanout. Both supported Linux architectures execute on native
 CI runners; there is no claim of emulated execution as native proof.
 
@@ -773,7 +785,7 @@ A successful push is not installation proof. Dispatch the public verification
 workflow for the exact completed release:
 
 ```bash
-gh workflow run verify-public-release.yml --ref main -f version=0.12.3
+gh workflow run verify-public-release.yml --ref main -f version=0.13.0
 ```
 
 Substitute the newly published version. Check both native fresh-install jobs,
