@@ -106,6 +106,25 @@ describe('sign-in throttling', () => {
     expect(waits).toEqual([]);
   });
 
+  it('spaces out a burst of attempts sent at once, before any of them has failed', async () => {
+    const waits: number[] = [];
+    const throttle = new SignInThrottle({
+      counters: new LocalAttemptCounters(1000, () => 5_000_000),
+      accountAddressLimit: 1000,
+      addressLimit: 1000,
+      now: () => 5_000_000,
+      sleep: (milliseconds) => { waits.push(milliseconds); return Promise.resolve(); }
+    });
+    const attempts = await Promise.all(Array.from({ length: 10 }, (_, index) => throttle.begin('account-a', `198.51.100.${index}`)));
+    expect(waits.sort((left, right) => left - right)).toEqual([500, 1500, 3500, 5000, 5000, 5000]);
+    // Once they are settled, a single later attempt is not held up by them.
+    await Promise.all(attempts.map((attempt) => attempt.abandoned()));
+    waits.length = 0;
+    await (await throttle.begin('account-b', '198.51.100.1')).succeeded();
+    await (await throttle.begin('account-a', '203.0.113.1')).abandoned();
+    expect(waits.filter((wait) => wait > DELAY_MAX_MS)).toEqual([]);
+  });
+
   it('does not count an attempt that ended without a verdict on the password', async () => {
     const counters = new LocalAttemptCounters(1000);
     const throttle = new SignInThrottle({ counters, accountAddressLimit: 2, addressLimit: 2, sleep: () => Promise.resolve() });

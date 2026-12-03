@@ -64,6 +64,8 @@ const MAXIMUM_TRACKED_ACCOUNTS = 10_000;
 export class SignInThrottle {
   /** Per account: when its latest password check was scheduled. */
   private readonly schedule = new Map<string, number>();
+  /** Per account: attempts whose password is being checked. They may all fail, so they count for the delay. */
+  private readonly inFlight = new Map<string, number>();
   private delayed = 0;
   private readonly now: () => number;
   private readonly sleep: (milliseconds: number) => Promise<void>;
@@ -93,10 +95,15 @@ export class SignInThrottle {
       throw this.refused(forPair.resetMs);
     }
     this.options.onCheck?.(false);
+    const ahead = this.inFlight.get(account) ?? 0;
+    this.inFlight.set(account, ahead + 1);
     let settled = false;
     const settle = async (work: () => Promise<void>): Promise<void> => {
       if (settled) return;
       settled = true;
+      const remaining = (this.inFlight.get(account) ?? 1) - 1;
+      if (remaining <= 0) this.inFlight.delete(account);
+      else this.inFlight.set(account, remaining);
       await work();
     };
     const attempt: SignInAttempt = {
@@ -115,7 +122,8 @@ export class SignInThrottle {
       })
     };
     try {
-      const wait = this.delayFor(account, await counters.count('account', account));
+      // Attempts already under way count like failures, so a burst sent at once is spaced out too.
+      const wait = this.delayFor(account, (await counters.count('account', account)) + ahead);
       if (wait > 0) {
         this.delayed += 1;
         try {
@@ -132,7 +140,8 @@ export class SignInThrottle {
   }
 
   /**
-   * How long this sign-in waits. Once an account has more than a few recent failures, its password
+   * How long this sign-in waits, given the account's recent failures and attempts under way.
+   * Once an account has more than a few, its password
    * checks are spaced by a gap that doubles with each further failure up to `DELAY_MAX_MS`.
    * Attempts arriving together queue behind one another, but no attempt waits longer than
    * `DELAY_MAX_MS`: the delay slows guessing and never turns a correct password away.
