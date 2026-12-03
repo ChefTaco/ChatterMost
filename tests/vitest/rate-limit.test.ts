@@ -86,6 +86,41 @@ describe('IPv6 clients share one budget per /64', () => {
   });
 });
 
+describe('undeclared reverse proxy', () => {
+  const peer = (remoteAddress: string) => ({ incoming: { socket: { remoteAddress } } });
+  const warnings = async (trustedProxies: string, requests: (server: Awaited<ReturnType<typeof createTestServer>>) => Promise<void>): Promise<Record<string, unknown>[]> => {
+    const server = await createTestServer({ TRUSTED_PROXIES: trustedProxies });
+    const lines: string[] = [];
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => { lines.push(String(chunk)); return true; });
+    try {
+      await requests(server);
+    } finally {
+      stderr.mockRestore();
+    }
+    await server.store.close(); await server.abuseControl.close();
+    return lines.filter((line) => line.includes('forwarded_request_without_trusted_proxies')).map((line) => JSON.parse(line) as Record<string, unknown>);
+  };
+
+  it('warns once when a forwarded request arrives and no proxy is trusted', async () => {
+    const logged = await warnings('', async (server) => {
+      await server.app.request('/favicon.svg', {}, peer('127.0.0.1'));
+      await server.app.request('/favicon.svg', { headers: { 'X-Forwarded-For': '198.51.100.7' } }, peer('127.0.0.1'));
+      await server.app.request('/favicon.svg', { headers: { 'X-Forwarded-For': '198.51.100.8' } }, peer('127.0.0.1'));
+    });
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toMatchObject({ level: 'warn', peer: '127.0.0.1' });
+    expect(JSON.stringify(logged)).not.toContain('198.51.100.7');
+  });
+
+  it('stays quiet when a proxy is trusted or nothing is forwarded', async () => {
+    expect(await warnings('127.0.0.1/32', async (server) => {
+      await server.app.request('/favicon.svg', { headers: { 'X-Forwarded-For': '198.51.100.7' } }, peer('127.0.0.1'));
+      await server.app.request('/favicon.svg', { headers: { 'X-Forwarded-For': '198.51.100.7' } }, peer('203.0.113.9'));
+    })).toEqual([]);
+    expect(await warnings('', async (server) => { await server.app.request('/favicon.svg', {}, peer('203.0.113.9')); })).toEqual([]);
+  });
+});
+
 describe('Redis rate-limit store', () => {
   it('counts a fixed window under a digest key and reports the wait from its TTL', async () => {
     const calls: { keys: string[]; arguments: string[] }[] = [];

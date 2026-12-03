@@ -327,11 +327,26 @@ export function rateLimit(env: AppEnv, abuseControl: AbuseControl, respond: Rate
   const scopeOf = (c: Context): string => routePath(c, -1) || '*';
   const loginSource = abuseControl.store('source', env.RATE_LIMIT_LOGIN_SOURCE_MAX);
   const generalSource = abuseControl.store('source', GENERAL_SOURCE_LIMIT);
+  // With no trusted proxy configured, a request that carries X-Forwarded-For usually means a
+  // reverse proxy is in front and was not declared: every client then shares the proxy's address
+  // for budgets and the audit trail. Said once per process, naming the peer and never the header.
+  let warnedUndeclaredProxy = proxies.entries.length > 0;
   return [
     hiveRateLimit({
       limiter: (c) => (CREDENTIAL_ROUTES.has(`${c.req.method} ${scopeOf(c)}`) ? loginSource : generalSource),
       trustedProxies: proxies,
       key: (c, client) => {
+        if (!warnedUndeclaredProxy && c.req.header('x-forwarded-for') !== undefined) {
+          warnedUndeclaredProxy = true;
+          process.stderr.write(
+            JSON.stringify({
+              level: 'warn',
+              message: 'forwarded_request_without_trusted_proxies',
+              peer: client.peer ?? 'unknown',
+              detail: 'A request carried X-Forwarded-For but TRUSTED_PROXIES is empty, so the header was ignored and the peer is treated as the client. If a reverse proxy is in front, set TRUSTED_PROXIES to its address or range.'
+            }) + '\n'
+          );
+        }
         abuseControl.recordProxyDecision(client.decision);
         return `${c.req.method}:${scopeOf(c)}:${clientAddressKey(client.address)}`;
       },

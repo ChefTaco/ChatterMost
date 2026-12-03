@@ -89,6 +89,10 @@ Hermes instructions live in the [client guide](clients.md),
   caller-chosen text and sometimes a password typed into the wrong field; it is no
   longer stored. Entries written by earlier releases are unchanged. See
   [privacy](privacy.md#audit-trail).
+- **Warning for an undeclared reverse proxy.** With `TRUSTED_PROXIES` empty, the first
+  request that carries `X-Forwarded-For` logs `forwarded_request_without_trusted_proxies`
+  once per process, naming the peer. The header is still ignored; the warning says that
+  rate limits and audit addresses are counting the proxy, not its clients.
 - **The File upload switch is enforced; agent registry settings are labelled as notes.**
   Several controls in the admin UI were stored and never read. System → **File upload**
   now does what it says: while it is off, `POST /api/v4/files` answers `501` with
