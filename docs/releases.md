@@ -89,6 +89,13 @@ Hermes instructions live in the [client guide](clients.md),
   caller-chosen text and sometimes a password typed into the wrong field; it is no
   longer stored. Entries written by earlier releases are unchanged. See
   [privacy](privacy.md#audit-trail).
+- **Native nginx site: `/internal/` is closed and sign-in has a request budget.** The
+  rendered site (`deploy/nginx.conf`, native deployment only) answers `404` for
+  `/internal/`, limits `POST /api/v4/users/login` to 60 requests a minute per address
+  (burst 20, then `429`), and includes a commented example restricting the Prometheus
+  and security-events routes to collector addresses. It takes effect at the next native
+  deployment. Container installations bring their own proxy: see
+  [deployment](deployment.md).
 - **Warning for an undeclared reverse proxy.** With `TRUSTED_PROXIES` empty, the first
   request that carries `X-Forwarded-For` logs `forwarded_request_without_trusted_proxies`
   once per process, naming the peer. The header is still ignored; the warning says that

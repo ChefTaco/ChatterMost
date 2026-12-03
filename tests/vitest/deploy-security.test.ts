@@ -156,6 +156,17 @@ describe('deployment secret controls', () => {
     expect(nginx).toContain('if ($host != __TAILSCALE_HOST__) { return 421; }');
     expect(nginx).toContain('https://__TAILSCALE_HOST__:__TLS_PORT__$request_uri');
     expect(nginx).toContain('Strict-Transport-Security "max-age=31536000" always');
+    // Internal routes never pass the proxy, and sign-in has its own request budget in front of the app.
+    expect(nginx).toMatch(/location \^~ \/internal\/ \{\s+return 404;\s+\}/u);
+    expect(nginx).toContain('limit_req_zone $binary_remote_addr zone=chattermost_sign_in:10m rate=60r/m;');
+    expect(nginx).toMatch(/location = \/api\/v4\/users\/login \{\s+limit_req zone=chattermost_sign_in burst=20 nodelay;\s+limit_req_status 429;\s+proxy_pass http:\/\/127\.0\.0\.1:__APP_PORT__;/u);
+    // Every active location forwards the real client address; the collector blocks stay an example.
+    const active = nginx.split('\n').filter((line) => !line.trim().startsWith('#')).join('\n');
+    expect(active.match(/proxy_pass /gu)).toHaveLength(3);
+    expect(active.match(/proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;/gu)).toHaveLength(3);
+    expect(active).not.toContain('allow ');
+    expect(nginx).toContain('# location = /api/v4/metrics/prometheus {');
+    expect(nginx).toContain('# location = /api/v4/security/events {');
     expect(service).toContain('ProtectSystem=strict');
     expect(service).toContain('ProtectHome=read-only');
     expect(service).toContain('PrivateDevices=true');
