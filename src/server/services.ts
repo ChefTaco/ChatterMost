@@ -1324,11 +1324,9 @@ export class TeamService {
       if (member === undefined) throw notFound('Team member');
       member.deleteAt = now;
       member.updateAt = now;
-      const teamChannelIds = new Set(
-        state.channels
-          .filter((channel) => channel.teamId === teamId && channel.deleteAt === 0)
-          .map((channel) => channel.id)
-      );
+      // Archived channels too: a membership left there would keep the removed member's access
+      // to the channel's history through every route that checks membership alone.
+      const teamChannelIds = new Set(state.channels.filter((channel) => channel.teamId === teamId).map((channel) => channel.id));
       state.channelMembers = state.channelMembers.filter(
         (channelMember) => !(channelMember.userId === userId && teamChannelIds.has(channelMember.channelId))
       );

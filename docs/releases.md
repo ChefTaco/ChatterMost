@@ -61,6 +61,12 @@ Hermes instructions live in the [client guide](clients.md),
   webhook contains its secret. The `path` field now holds the route pattern, such as
   `/api/v4/webhooks/incoming/:id/:secret`. A webhook whose delivery ever failed with a
   `500` may have its secret in older logs: rotate it if those logs are shared.
+- **Security: removal from a team also ends memberships of its archived channels.**
+  Removing a member from a team dropped their memberships of the team's active channels
+  only, so posts of an archived channel stayed readable to them by ID. All of the
+  team's channel memberships now go; direct and group conversations are unaffected.
+  Members removed by an earlier release keep such leftover rows until they are added to
+  and removed from the team again.
 - **Security: stored preferences are capped at 1 MiB per account.** An account could
   store about 40 MB of preferences (2,000 entries of 20,000 characters), all held in
   the shared runtime state. A write that would take an account's preferences (category,

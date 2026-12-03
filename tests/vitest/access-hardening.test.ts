@@ -261,3 +261,30 @@ describe('request error log', () => {
     expect(JSON.parse(logged[0] ?? '{}') as Record<string, unknown>).toMatchObject({ method: 'POST', path: '/api/v4/webhooks/incoming/:id/:secret', error: 'synthetic storage failure' });
   });
 });
+
+describe('removal from a team', () => {
+  it('ends the member\'s memberships of the team\'s archived channels too', async () => {
+    const server = await createTestServer();
+    const adminToken = await login(server);
+    const member = await inviteMember(server, adminToken, 'leaver');
+    const teamId = server.services.teams.defaultTeamIds()[0] ?? '';
+    const created = async (name: string): Promise<{ id: string }> => (await (await sendJson(server, adminToken, '/api/v4/channels', { team_id: teamId, name, display_name: name, type: 'P' })).json()) as { id: string };
+    const archived = await created('archived-plans');
+    const active = await created('active-plans');
+    for (const channel of [archived, active]) {
+      expect((await sendJson(server, adminToken, `/api/v4/channels/${channel.id}/members`, { user_id: member.id })).status).toBe(200);
+    }
+    const posted = (await (await sendJson(server, adminToken, '/api/v4/posts', { channel_id: archived.id, message: 'plans before archiving' })).json()) as { id: string };
+    expect((await server.app.request(`/api/v4/channels/${archived.id}`, { method: 'DELETE', headers: bearer(adminToken) })).status).toBe(200);
+    // Before removal the member still reads the archived channel's post by ID.
+    expect((await server.app.request(`/api/v4/posts/${posted.id}`, { headers: bearer(member.token) })).status).toBe(200);
+
+    expect((await server.app.request(`/api/v4/teams/${teamId}/members/${member.id}`, { method: 'DELETE', headers: bearer(adminToken) })).status).toBe(200);
+    const memberships = server.store.read((state) => state.channelMembers.filter((row) => row.userId === member.id).map((row) => row.channelId));
+    expect(memberships).not.toContain(archived.id);
+    expect(memberships).not.toContain(active.id);
+    expect((await server.app.request(`/api/v4/posts/${posted.id}`, { headers: bearer(member.token) })).status).toBe(404);
+    // Direct conversations are not part of the team and stay.
+    expect((await sendJson(server, member.token, '/api/v4/channels/direct', [server.services.users.findByUsername('admin')?.id ?? ''])).status).toBe(200);
+  });
+});
