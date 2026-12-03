@@ -2550,6 +2550,11 @@ export class FileService {
   ) {}
 
   public async storeFile(input: UploadInput): Promise<FileInfoRecord> {
+    // The System console's "File upload" switch. Off refuses every new upload, as upstream does;
+    // files already stored stay readable.
+    if (!this.store.read((state) => state.privacySettings.enableFileAttachments)) {
+      throw new HttpAppError('api.file.attachments.disabled.app_error', 'File attachments have been disabled on this server.', 501);
+    }
     this.channels.assertMember(input.channelId, input.userId);
     this.channels.getChannel(input.channelId);
     if (input.bytes.byteLength > 25 * 1024 * 1024) {
@@ -3618,7 +3623,8 @@ export class AgentService {
    * Reports what the enforced rules would do for an agent (or user) posting in a channel: the channel
    * must exist and not be archived, and the poster must be a member. It also reports who would see
    * the post, the supervision mode and the channel retention limit. Agent registry permissions,
-   * routing, memory flags and allowlists are recorded but not enforced, so they never change the result.
+   * routing, memory flags and allowlists are operator notes: recorded, shown to admins as such and
+   * not enforced, so they never change the result.
    */
   public policySimulation(actor: UserRecord, input: JsonRecord): JsonRecord {
     requireAdmin(actor);

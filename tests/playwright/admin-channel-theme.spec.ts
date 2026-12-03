@@ -265,6 +265,37 @@ test('channel policy and Hermes health panels are wired', async ({ page, request
   await expect(page.locator('.metric-tile').filter({ hasText: 'Bot token' })).toContainText('Configured');
 });
 
+test('File upload switch removes the attach control, and agent notes are labelled as not enforced', async ({ page, request }) => {
+  const token = await adminToken(request);
+  const setUploads = async (enabled: boolean): Promise<void> => {
+    const response = await request.put('/api/v4/config/patch', { headers: { Authorization: `Bearer ${token}` }, data: { PrivacySettings: { EnableFileAttachments: enabled } } });
+    expect(response.ok()).toBeTruthy();
+  };
+  await loginAsAdmin(page);
+  await enableAdminMode(page);
+  await expect(page.getByLabel('Attach files')).toBeAttached();
+  try {
+    await page.getByRole('button', { name: 'System', exact: true }).click();
+    await page.getByLabel('File upload').uncheck();
+    await page.getByRole('button', { name: 'Save settings' }).click();
+    await expect(page.getByText('Settings saved.')).toBeVisible();
+    await expect(page.getByLabel('Attach files')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Send' })).toBeVisible();
+  } finally {
+    // Other tests share this server and upload files.
+    await setUploads(true);
+  }
+  await page.reload();
+  await expect(page.getByLabel('Attach files')).toBeAttached();
+
+  await enableAdminMode(page);
+  await page.getByRole('button', { name: 'Members', exact: true }).click();
+  await page.getByRole('button', { name: 'Agents', exact: true }).click();
+  await expect(page.getByTestId('agent-notes-notice')).toContainText('does not enforce them');
+  await expect(page.getByLabel('Can post messages (note, not enforced)')).toBeVisible();
+  await expect(page.getByLabel('Allowed users (note, not enforced)')).toBeVisible();
+});
+
 test('admin adds custom emoji and uses it in the picker', async ({ page }) => {
   await loginAsAdmin(page);
   await enableAdminMode(page);

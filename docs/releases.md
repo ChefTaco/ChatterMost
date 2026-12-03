@@ -67,6 +67,16 @@ Hermes instructions live in the [client guide](clients.md),
   team's channel memberships now go; direct and group conversations are unaffected.
   Members removed by an earlier release keep such leftover rows until they are added to
   and removed from the team again.
+- **The File upload switch is enforced; agent registry settings are labelled as notes.**
+  Several controls in the admin UI were stored and never read. System → **File upload**
+  now does what it says: while it is off, `POST /api/v4/files` answers `501` with
+  Mattermost's `api.file.attachments.disabled.app_error` for everyone and the built-in
+  UI hides the attach control; stored files stay readable. Its stored default is on,
+  which is how every installation behaved. The Agents form's "Can post messages", "Can
+  attach files", "Can use webhooks", "Allowed users" and "No-memory channels" stay
+  unenforced and now say so ("note, not enforced") above and on each control: an agent
+  registry entry is not linked to an account, and enforcing values saved while they did
+  nothing could stop bots that work today.
 - **Security: a system admin needs the current password to change their own.**
   `PUT /api/v4/users/{user_id}/password` and `POST /admin/users/{id}/reset-password`
   let a system admin replace their own password with only a session, so a stolen
@@ -115,6 +125,8 @@ Hermes instructions live in the [client guide](clients.md),
   in the log after the upgrade; if it is there, set `HERMES_BOT_USERNAME` to a free name
   and restart, or create the bot in the admin UI and give Hermes its token. An
   installation whose bot account was created by the server is unaffected.
+- **Check System → File upload before upgrading.** If it was ever switched off, uploads
+  kept working until now and stop with this release. Switch it on to keep them.
 - **Administrators who do not know their own native password.** An administrator
   account provisioned by the suite gets a random native password that nobody knows, and
   could until now set one from a signed-in session. After the upgrade such an

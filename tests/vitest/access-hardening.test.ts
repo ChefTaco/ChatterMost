@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { ChannelRecord } from '../../src/server/domain.js';
 import { createId } from '../../src/shared/mattermost.js';
+import { webClient } from '../../src/web/assets.js';
 
 import { createServices, MAX_PREFERENCE_BYTES_PER_USER } from '../../src/server/services.js';
 import { bearer, createTestServer, firstChannelId, inviteMember, loadTestEnv, login, sendJson } from './helpers.js';
@@ -323,4 +324,52 @@ describe('password changes', () => {
     const signedIn = await server.app.request('/api/v4/users/login', { method: 'POST', headers: server.baseHeaders, body: JSON.stringify({ login_id: 'resetme', password: 'ResetAgainPassword123!' }) });
     expect(signedIn.status).toBe(200);
   }, 30_000);
+});
+
+describe('stored controls', () => {
+  const upload = (server: Awaited<ReturnType<typeof createTestServer>>, token: string, channelId: string): Response | Promise<Response> => {
+    const form = new FormData();
+    form.set('channel_id', channelId);
+    form.set('files', new File(['hello'], 'note.txt', { type: 'text/plain' }));
+    return server.app.request('/api/v4/files', { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: form });
+  };
+
+  it('refuses uploads while the File upload switch is off, for members, admins and bots', async () => {
+    const server = await createTestServer({ HERMES_BOT_TOKEN: 'fixture-bot-token' });
+    const adminToken = await login(server);
+    const member = await inviteMember(server, adminToken, 'uploader');
+    const channelId = await firstChannelId(server.app, adminToken);
+    // The stored default allows uploads, as before.
+    expect(server.services.privacy.get().enableFileAttachments).toBe(true);
+    const stored = await upload(server, member.token, channelId);
+    expect(stored.status).toBe(201);
+    const fileId = ((await stored.json()) as { file_infos: { id: string }[] }).file_infos[0]?.id ?? '';
+
+    expect((await sendJson(server, adminToken, '/api/v4/config/patch', { PrivacySettings: { EnableFileAttachments: false } }, 'PUT')).status).toBe(200);
+    for (const token of [member.token, adminToken, 'fixture-bot-token']) {
+      const refused = await upload(server, token, channelId);
+      expect(refused.status).toBe(501);
+      expect((await refused.json()) as { id: string }).toMatchObject({ id: 'api.file.attachments.disabled.app_error' });
+    }
+    // Files stored earlier stay readable and can still be attached.
+    expect((await server.app.request(`/api/v4/files/${fileId}`, { headers: bearer(member.token) })).status).toBe(200);
+    expect((await sendJson(server, member.token, '/api/v4/posts', { channel_id: channelId, message: 'earlier file', file_ids: [fileId] })).status).toBe(201);
+
+    expect((await sendJson(server, adminToken, '/api/v4/config/patch', { PrivacySettings: { EnableFileAttachments: true } }, 'PUT')).status).toBe(200);
+    expect((await upload(server, 'fixture-bot-token', channelId)).status).toBe(201);
+  });
+
+  it('leaves a bot working whatever its agent registry notes say, and labels them as not enforced', async () => {
+    const server = await createTestServer({ HERMES_BOT_TOKEN: 'fixture-bot-token' });
+    const adminToken = await login(server);
+    const channelId = await firstChannelId(server.app, adminToken);
+    const saved = await sendJson(server, adminToken, '/api/v4/agents', { name: 'Hermes Agent', username: 'hermes', verified: true, permissions: { post: false, files: false, webhooks: false }, userAllowlists: { users: [] } });
+    expect(saved.status).toBe(200);
+    expect((await sendJson(server, 'fixture-bot-token', '/api/v4/posts', { channel_id: channelId, message: 'still working' })).status).toBe(201);
+    expect((await upload(server, 'fixture-bot-token', channelId)).status).toBe(201);
+    for (const label of ['Can post messages', 'Can attach files', 'Can use webhooks', 'Allowed users', 'No-memory channels']) {
+      expect(webClient).toContain(`${label} (note, not enforced)`);
+    }
+    expect(webClient).toContain('ChatterMost stores them and does not enforce them');
+  });
 });
