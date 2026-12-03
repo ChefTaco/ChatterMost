@@ -340,6 +340,21 @@ export class PrivacySettingsService {
 }
 
 const CHANNEL_WIDE_MENTIONS = new Set(['channel', 'all', 'here']);
+/** Names no new account may take: the channel-wide mention words and the system's own name. */
+const RESERVED_USERNAMES: ReadonlySet<string> = new Set(['all', 'channel', 'here', 'system']);
+
+/**
+ * Refuses a name for a new or renamed account. Nobody may take a reserved word, and a person may
+ * not take the configured bot's name: the bot token is bound to the account with that name.
+ * Accounts that already hold such a name keep it and keep working.
+ */
+export function assertUsernameAllowed(username: string, env: Pick<AppEnv, 'HERMES_BOT_USERNAME'>, kind: 'person' | 'bot'): void {
+  const normalized = username.toLowerCase();
+  if (RESERVED_USERNAMES.has(normalized) || (kind === 'person' && normalized === env.HERMES_BOT_USERNAME.toLowerCase())) {
+    throw badRequest('Username is reserved');
+  }
+}
+
 /** The channels a new installation creates for everyone. */
 const DEFAULT_CHANNELS = [
   { name: 'town-square', displayName: 'Town Square' },
@@ -574,11 +589,14 @@ export class UserService {
       email: this.env.ADMIN_EMAIL,
       password: this.env.ADMIN_PASSWORD,
       role: 'system_admin system_user',
-      actorUserId: null
+      actorUserId: null,
+      operatorNamed: true
     }, this.env.ADMIN_INITIAL_ID);
   }
 
-  public async createUser(input: { username: string; email: string; password: string; role: string; actorUserId: string | null; isBot?: boolean; botDescription?: string }, initialId?: string): Promise<UserRecord> {
+  /** `operatorNamed` is for the accounts the installation's own settings name (the first admin and the bot). */
+  public async createUser(input: { username: string; email: string; password: string; role: string; actorUserId: string | null; isBot?: boolean; botDescription?: string; operatorNamed?: boolean }, initialId?: string): Promise<UserRecord> {
+    if (input.operatorNamed !== true) assertUsernameAllowed(input.username, this.env, input.isBot === true ? 'bot' : 'person');
     const normalizedUsername = input.username.toLowerCase();
     const normalizedEmail = input.email.toLowerCase();
     const now = nowMs();
@@ -1068,6 +1086,7 @@ export class InviteService {
     if (!usable(this.store.read((state) => state.inviteCodes.find((entry) => entry.codeHash === hash)))) {
       throw badRequest('Invite code is invalid or expired');
     }
+    assertUsernameAllowed(normalizedUsername, this.env, 'person');
     const passwordHash = await hashPassword(input.password);
     const enrolled = await this.store.write((state) => {
       const candidate = state.inviteCodes.find((entry) => entry.codeHash === hash);
@@ -3133,6 +3152,22 @@ export class BotService {
       return null;
     }
     const existing = this.users.findByUsername(this.env.HERMES_BOT_USERNAME);
+    if (existing !== null && !existing.isBot) {
+      // The name belongs to a person. Binding the bot token to it would let the token act as
+      // that person, so the bot is not set up, and a binding an earlier release made is removed.
+      const removed = await this.store.write((state) => {
+        const before = state.bots.length;
+        state.bots = state.bots.filter((bot) => bot.userId !== existing.id);
+        const count = before - state.bots.length;
+        if (count > 0) appendAuditLog(state, { action: 'bot.token_binding_removed', targetId: existing.id, metadata: { reason: 'not_a_bot_account' } });
+        return count;
+      });
+      if (removed > 0) this.hub.closeUnauthorized();
+      process.stderr.write(
+        JSON.stringify({ level: 'error', message: 'hermes_bot_username_taken', user_id: existing.id, removed_token_bindings: removed, action: 'Set HERMES_BOT_USERNAME to a free name, or create the bot in the admin UI' }) + '\n'
+      );
+      return null;
+    }
     const botUser =
       existing ??
       (await this.users.createUser({
@@ -3142,7 +3177,8 @@ export class BotService {
         role: 'system_user',
         actorUserId: null,
         isBot: true,
-        botDescription: this.env.HERMES_BOT_DISPLAY_NAME
+        botDescription: this.env.HERMES_BOT_DISPLAY_NAME,
+        operatorNamed: true
       }));
     const now = nowMs();
     await this.store.write((state) => {
@@ -3196,6 +3232,7 @@ export class BotService {
         throw conflict('Username belongs to a non-bot account');
       }
       if (user === undefined) {
+        assertUsernameAllowed(normalizedUsername, this.env, 'bot');
         const email = `${normalizedUsername}@bot.localhost`;
         if (state.users.some((candidate) => candidate.email === email)) {
           throw conflict('Email already exists');
@@ -3315,6 +3352,7 @@ export class BotService {
       ) {
         throw conflict('Username already exists');
       }
+      if (user.username !== normalizedUsername) assertUsernameAllowed(normalizedUsername, this.env, 'bot');
       if (user.email.toLowerCase().endsWith('@bot.localhost')) {
         const syntheticEmail = `${normalizedUsername}@bot.localhost`;
         if (state.users.some((candidate) => candidate.id !== botUserId && candidate.email.toLowerCase() === syntheticEmail)) {

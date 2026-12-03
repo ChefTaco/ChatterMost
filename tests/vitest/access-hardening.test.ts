@@ -3,8 +3,8 @@ import { describe, expect, it } from 'vitest';
 import type { ChannelRecord } from '../../src/server/domain.js';
 import { createId } from '../../src/shared/mattermost.js';
 
-import { MAX_PREFERENCE_BYTES_PER_USER } from '../../src/server/services.js';
-import { bearer, createTestServer, firstChannelId, inviteMember, login, sendJson } from './helpers.js';
+import { createServices, MAX_PREFERENCE_BYTES_PER_USER } from '../../src/server/services.js';
+import { bearer, createTestServer, firstChannelId, inviteMember, loadTestEnv, login, sendJson } from './helpers.js';
 
 describe('post edit history', () => {
   it('is readable by the author and system admins, not by other channel members', async () => {
@@ -164,5 +164,76 @@ describe('default channels and channel names', () => {
     const again = await server.services.channels.ensureDefaultChannels(teamId, admin.id);
     expect(again.map((channel) => channel.id)).toEqual([townSquare.id, offTopic.id]);
     expect(server.services.channels.defaultChannelIds()).toEqual([townSquare.id]);
+  });
+});
+
+describe('bot identity and reserved usernames', () => {
+  it('does not bind the configured bot token to a person who holds the bot name', async () => {
+    // No bot is configured yet, and (as an earlier release allowed) a person holds its name.
+    const server = await createTestServer({ HERMES_BOT_TOKEN: '', HERMES_BOT_USERNAME: 'otherbot' });
+    const adminToken = await login(server);
+    const person = await inviteMember(server, adminToken, 'hermes');
+    const configured = createServices(server.store, await loadTestEnv({ HERMES_BOT_TOKEN: 'fixture-bot-token', HERMES_BOT_USERNAME: 'hermes' }));
+    expect(await configured.bots.ensureHermesBot()).toBeNull();
+    expect(configured.sessions.authenticateToken('fixture-bot-token')).toBeNull();
+    expect(server.store.read((state) => state.bots.some((bot) => bot.userId === person.id))).toBe(false);
+
+    // A binding an earlier release made is removed at the next start, and the person keeps signing in.
+    await server.store.write((state) => {
+      state.bots.push({ id: 'legacybinding', userId: person.id, tokenHash: 'fixture-hash', displayName: 'Hermes Agent', description: '', createAt: 1, updateAt: 1 });
+    });
+    expect(await configured.bots.ensureHermesBot()).toBeNull();
+    expect(server.store.read((state) => state.bots.some((bot) => bot.userId === person.id))).toBe(false);
+    expect(server.services.auditLog.list().some((entry) => entry.action === 'bot.token_binding_removed' && entry.targetId === person.id)).toBe(true);
+    expect((await server.app.request('/api/v4/users/me', { headers: bearer(person.token) })).status).toBe(200);
+  });
+
+  it('still sets up and re-binds the bot account under its configured name', async () => {
+    const server = await createTestServer({ HERMES_BOT_TOKEN: 'fixture-bot-token' });
+    const bot = server.services.sessions.authenticateToken('fixture-bot-token');
+    expect(bot?.user).toMatchObject({ username: 'hermes', isBot: true });
+    expect((await server.services.bots.ensureHermesBot())?.id).toBe(bot?.user.id);
+  });
+
+  it('reserves the bot name and the mention words for new and renamed accounts', async () => {
+    const server = await createTestServer();
+    const adminToken = await login(server);
+    const signUp = async (username: string): Promise<number> => {
+      const invite = (await (await sendJson(server, adminToken, '/admin/invites', {})).json()) as { code: string };
+      const response = await server.app.request('/api/v4/users', {
+        method: 'POST',
+        headers: server.baseHeaders,
+        body: JSON.stringify({ invite_code: invite.code, username, email: `${username}-signup@example.test`, password: 'SignUpPassword123!' })
+      });
+      return response.status;
+    };
+    for (const name of ['all', 'channel', 'here', 'system', 'hermes']) {
+      expect([name, await signUp(name)]).toEqual([name, 400]);
+      const created = await sendJson(server, adminToken, '/admin/users', { username: name, email: `${name}-admin@example.test`, password: 'AdminMadePassword123!' });
+      expect([name, created.status]).toEqual([name, 400]);
+      expect(server.services.users.findByEmail(`${name}-admin@example.test`)).toBeNull();
+    }
+    expect(await signUp('allison')).toBe(201);
+
+    // Bots may not take a mention word either, when created or renamed.
+    expect((await sendJson(server, adminToken, '/admin/bots', { username: 'here', display_name: 'Here Bot' })).status).toBe(400);
+    const helper = (await (await sendJson(server, adminToken, '/admin/bots', { username: 'helperbot', display_name: 'Helper Bot' })).json()) as { user: { id: string } };
+    expect((await sendJson(server, adminToken, `/admin/bots/${helper.user.id}`, { username: 'all', display_name: 'Helper Bot' }, 'PUT')).status).toBe(400);
+    expect((await sendJson(server, adminToken, `/admin/bots/${helper.user.id}`, { username: 'helperbot', display_name: 'Helper' }, 'PUT')).status).toBe(200);
+    // The configured bot keeps its name: its token can be rotated through the same route.
+    expect((await sendJson(server, adminToken, '/admin/bots', { username: 'hermes', display_name: 'Hermes Agent' })).status).toBe(201);
+  });
+
+  it('keeps an existing account with a reserved name working', async () => {
+    const server = await createTestServer();
+    const adminToken = await login(server);
+    const member = await inviteMember(server, adminToken, 'sysop');
+    await server.store.write((state) => {
+      const user = state.users.find((candidate) => candidate.id === member.id);
+      if (user !== undefined) user.username = 'system';
+    });
+    const signedIn = await server.app.request('/api/v4/users/login', { method: 'POST', headers: server.baseHeaders, body: JSON.stringify({ login_id: 'system', password: member.password }) });
+    expect(signedIn.status).toBe(200);
+    expect((await sendJson(server, member.token, `/api/v4/users/${member.id}/patch`, { nickname: 'Sys' }, 'PUT')).status).toBe(200);
   });
 });

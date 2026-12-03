@@ -47,6 +47,15 @@ Hermes instructions live in the [client guide](clients.md),
   `store.sql_channel.save_channel.exists.app_error`; an archived channel frees its name.
   A lookup by name returns the active channel, preferring the default. See the upgrade
   notes for existing duplicates.
+- **Security: the configured bot token is bound to a bot account only, and its name is
+  reserved.** At startup the `HERMES_BOT_TOKEN` was bound to whichever account held
+  `HERMES_BOT_USERNAME`, including a person who had taken that name before the bot was
+  configured; the token then acted as that person. Startup now leaves a person's account
+  alone: it logs `hermes_bot_username_taken`, sets up no bot and removes a token binding
+  an earlier release made (audit entry `bot.token_binding_removed`). New accounts can no
+  longer be named `all`, `channel`, `here` or `system`, and a person cannot sign up or be
+  created with the configured bot's name; bots cannot be created with or renamed to the
+  four reserved words. Existing accounts keep their names and keep working.
 - **Security: stored preferences are capped at 1 MiB per account.** An account could
   store about 40 MB of preferences (2,000 entries of 20,000 characters), all held in
   the shared runtime state. A write that would take an account's preferences (category,
@@ -81,6 +90,12 @@ Hermes instructions live in the [client guide](clients.md),
   automatically by an earlier release, and invites created before the upgrade still list
   the channels they were created with. Clients that create channels must now pick a name
   that is free in the team; the built-in UI shows the error and keeps the form.
+- **If a person holds the bot's name, the bot token stops working until you choose
+  another name.** This only affects an installation where `HERMES_BOT_USERNAME` (default
+  `hermes`) is the username of a person's account. Look for `hermes_bot_username_taken`
+  in the log after the upgrade; if it is there, set `HERMES_BOT_USERNAME` to a free name
+  and restart, or create the bot in the admin UI and give Hermes its token. An
+  installation whose bot account was created by the server is unaffected.
 - With `ENABLE_DISTRIBUTED_RATE_LIMIT=true` the sign-in counters live in Redis under
   `chattermost:sign-in:*` keys (digests only). Counters of the previous scheme expire on
   their own within a minute.

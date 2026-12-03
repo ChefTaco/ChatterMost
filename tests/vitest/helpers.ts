@@ -3,19 +3,16 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { createServerApp, type ServerApp } from '../../src/server/app.js';
-import { loadEnv } from '../../src/server/env.js';
+import { loadEnv, type AppEnv } from '../../src/server/env.js';
 
 export type TestServer = ServerApp & {
   baseHeaders: HeadersInit;
 };
 
-/**
- * A server on an in-memory store. Sign-in waits are skipped unless `signInDelay` is given, so a
- * test that fails several sign-ins for one account does not sleep.
- */
-export async function createTestServer(overrides: Record<string, string | undefined> = {}, options: { signInDelay?: (milliseconds: number) => Promise<void> } = {}): Promise<TestServer> {
+/** The settings a test server runs with, on fresh temporary file directories. */
+export async function loadTestEnv(overrides: Record<string, string | undefined> = {}): Promise<AppEnv> {
   const root = await mkdtemp(path.join(os.tmpdir(), 'chattermost-test-'));
-  const env = loadEnv({
+  return loadEnv({
     enforceFileMode: false,
     overrides: {
       NODE_ENV: 'test',
@@ -33,6 +30,14 @@ export async function createTestServer(overrides: Record<string, string | undefi
       ...overrides
     }
   });
+}
+
+/**
+ * A server on an in-memory store. Sign-in waits are skipped unless `signInDelay` is given, so a
+ * test that fails several sign-ins for one account does not sleep.
+ */
+export async function createTestServer(overrides: Record<string, string | undefined> = {}, options: { signInDelay?: (milliseconds: number) => Promise<void> } = {}): Promise<TestServer> {
+  const env = await loadTestEnv(overrides);
   const server = await createServerApp(env, { storePath: null, signInDelay: options.signInDelay ?? (() => Promise.resolve()) });
   return { ...server, baseHeaders: { 'Content-Type': 'application/json' } };
 }
