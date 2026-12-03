@@ -56,6 +56,11 @@ Hermes instructions live in the [client guide](clients.md),
   longer be named `all`, `channel`, `here` or `system`, and a person cannot sign up or be
   created with the configured bot's name; bots cannot be created with or renamed to the
   four reserved words. Existing accounts keep their names and keep working.
+- **Security: the error log names the route, not the request path.** An unexpected
+  error (`unhandled_request_error`) logged the request path, which for an incoming
+  webhook contains its secret. The `path` field now holds the route pattern, such as
+  `/api/v4/webhooks/incoming/:id/:secret`. A webhook whose delivery ever failed with a
+  `500` may have its secret in older logs: rotate it if those logs are shared.
 - **Security: stored preferences are capped at 1 MiB per account.** An account could
   store about 40 MB of preferences (2,000 entries of 20,000 characters), all held in
   the shared runtime state. A write that would take an account's preferences (category,

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { ChannelRecord } from '../../src/server/domain.js';
 import { createId } from '../../src/shared/mattermost.js';
@@ -235,5 +235,29 @@ describe('bot identity and reserved usernames', () => {
     const signedIn = await server.app.request('/api/v4/users/login', { method: 'POST', headers: server.baseHeaders, body: JSON.stringify({ login_id: 'system', password: member.password }) });
     expect(signedIn.status).toBe(200);
     expect((await sendJson(server, member.token, `/api/v4/users/${member.id}/patch`, { nickname: 'Sys' }, 'PUT')).status).toBe(200);
+  });
+});
+
+describe('request error log', () => {
+  it('names the route pattern, so a webhook secret in the path is not logged', async () => {
+    const server = await createTestServer();
+    const adminToken = await login(server);
+    const channelId = await firstChannelId(server.app, adminToken);
+    const webhook = (await (await sendJson(server, adminToken, '/api/v4/webhooks/incoming', { channel_id: channelId, label: 'Reporter' })).json()) as { id: string; secret: string };
+    const lines: string[] = [];
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => { lines.push(String(chunk)); return true; });
+    const createPost = vi.spyOn(server.services.posts, 'createPost').mockRejectedValue(new Error('synthetic storage failure'));
+    try {
+      const response = await server.app.request(`/api/v4/webhooks/incoming/${webhook.id}/${webhook.secret}`, { method: 'POST', headers: server.baseHeaders, body: JSON.stringify({ text: 'hello' }) });
+      expect(response.status).toBe(500);
+    } finally {
+      stdout.mockRestore();
+      createPost.mockRestore();
+    }
+    const logged = lines.filter((line) => line.includes('unhandled_request_error'));
+    expect(logged).toHaveLength(1);
+    expect(logged.join('')).not.toContain(webhook.secret);
+    expect(logged.join('')).not.toContain(webhook.id);
+    expect(JSON.parse(logged[0] ?? '{}') as Record<string, unknown>).toMatchObject({ method: 'POST', path: '/api/v4/webhooks/incoming/:id/:secret', error: 'synthetic storage failure' });
   });
 });

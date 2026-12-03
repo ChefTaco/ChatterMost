@@ -12,6 +12,7 @@ import { matchesSha256Digest } from '@hivemagnus/hive-common/secrets';
 import { Hono } from 'hono';
 import type { Context, MiddlewareHandler } from 'hono';
 import { bodyLimit as honoBodyLimit } from 'hono/body-limit';
+import { routePath } from 'hono/route';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { parse as parseCookie, serialize as serializeCookie } from 'cookie';
 import { z } from 'zod';
@@ -344,14 +345,15 @@ export async function createServerApp(env: AppEnv, options: ServerAppOptions = {
       return c.json(mattermostError(appError, requestId), appError.statusCode as ContentfulStatusCode);
     }
     // Unexpected errors are not surfaced to clients, but must be observable in
-    // production logs so a 500 can be diagnosed after the fact.
+    // production logs so a 500 can be diagnosed after the fact. The log names the route
+    // pattern, never the request path: a path can carry a secret (an incoming webhook's).
     process.stdout.write(
       JSON.stringify({
         level: 'error',
         message: 'unhandled_request_error',
         request_id: requestId,
         method: c.req.method,
-        path: new URL(c.req.url).pathname,
+        path: routePath(c, -1) || '*',
         error: error instanceof Error ? error.message : 'Unknown error',
         stack: error instanceof Error ? error.stack : undefined
       }) + '\n'
