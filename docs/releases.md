@@ -17,12 +17,42 @@ Hermes instructions live in the [client guide](clients.md),
 
 ## Unreleased
 
+- **Security: sign-in throttling can no longer lock an account out.** Every sign-in
+  attempt, right or wrong and from any address, was counted against the account before
+  the password was checked, so anyone who knew a username (the administrator's is
+  set at installation) could keep that account refused with `429` by sending wrong
+  passwords. Sign-in now counts failed attempts only and refuses a client address only
+  for its own failures: `RATE_LIMIT_LOGIN_ACCOUNT_MAX` (20) failed sign-ins for one
+  account from one address in 15 minutes, or `RATE_LIMIT_LOGIN_SOURCE_MAX` (20) failed
+  sign-ins from one address in a minute. A successful sign-in clears that address's
+  failures for the account. Failures from other addresses never refuse a sign-in: after
+  three recent failures for an account, its password checks are spaced by a wait that
+  doubles from 0.25 to at most 5 seconds, so the owner signs in after a short wait.
+  Guessing is slower than before: one address gets 20 guesses per account per 15
+  minutes (20 a minute before), and guesses for one account from many addresses queue
+  behind that spacing. See the upgrade notes.
 - **Security: IPv6 clients are budgeted by /64.** The per-address request budgets, the
   WebSocket handshake budget and the per-address open-socket ceiling
   (`WEBSOCKET_MAX_CONNECTIONS_PER_SOURCE`) keyed on the full IPv6 address, so a host
   holding a /64 got a fresh budget for every address it used. They now key on the /64
   network; IPv4 clients are unchanged. Several IPv6 clients in one /64 (one household or
   one host's containers) now share those budgets.
+
+### Upgrade notes for the unreleased changes
+
+- **Sign-in limits changed meaning; the settings keep their names and defaults.**
+  `RATE_LIMIT_LOGIN_ACCOUNT_MAX` was sign-in attempts per account per minute from all
+  addresses together; it is now failed sign-ins for one account from one client address
+  in 15 minutes. `RATE_LIMIT_LOGIN_SOURCE_MAX` was sign-in requests per address per
+  minute; for sign-in it now counts failed attempts only (successful sign-ins no longer
+  spend it, and sign-in requests fall under the general 240 a minute per address). It
+  is unchanged as the request budget of sign-up, password change and password reset.
+  No setting needs to change. A client that retries a wrong password in a loop is
+  refused after 20 failures for up to 15 minutes instead of one minute, and a sign-in
+  for an account under a guessing attack may take up to 5 seconds longer.
+- With `ENABLE_DISTRIBUTED_RATE_LIMIT=true` the sign-in counters live in Redis under
+  `chattermost:sign-in:*` keys (digests only). Counters of the previous scheme expire on
+  their own within a minute.
 
 ## Changes in 0.12.3
 

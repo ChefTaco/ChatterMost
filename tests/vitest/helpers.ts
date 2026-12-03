@@ -9,7 +9,11 @@ export type TestServer = ServerApp & {
   baseHeaders: HeadersInit;
 };
 
-export async function createTestServer(overrides: Record<string, string | undefined> = {}): Promise<TestServer> {
+/**
+ * A server on an in-memory store. Sign-in waits are skipped unless `signInDelay` is given, so a
+ * test that fails several sign-ins for one account does not sleep.
+ */
+export async function createTestServer(overrides: Record<string, string | undefined> = {}, options: { signInDelay?: (milliseconds: number) => Promise<void> } = {}): Promise<TestServer> {
   const root = await mkdtemp(path.join(os.tmpdir(), 'chattermost-test-'));
   const env = loadEnv({
     enforceFileMode: false,
@@ -29,7 +33,7 @@ export async function createTestServer(overrides: Record<string, string | undefi
       ...overrides
     }
   });
-  const server = await createServerApp(env, { storePath: null });
+  const server = await createServerApp(env, { storePath: null, signInDelay: options.signInDelay ?? (() => Promise.resolve()) });
   return { ...server, baseHeaders: { 'Content-Type': 'application/json' } };
 }
 

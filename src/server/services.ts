@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { createChatIdentity } from './oathweave.js';
 import path from 'node:path';
 
-import { badRequest, conflict, createId, forbidden, notFound, nowMs, unauthorized, type JsonRecord, type MattermostAutocompleteSuggestion, type MattermostChannelType, type MattermostCommandResponse, type MattermostUserStatus, type WebSocketBroadcast, type WebSocketEventEnvelope, type WebSocketResponseFrame } from '../shared/mattermost.js';
+import { HttpAppError, badRequest, conflict, createId, forbidden, notFound, nowMs, unauthorized, type JsonRecord, type MattermostAutocompleteSuggestion, type MattermostChannelType, type MattermostCommandResponse, type MattermostUserStatus, type WebSocketBroadcast, type WebSocketEventEnvelope, type WebSocketResponseFrame } from '../shared/mattermost.js';
 import type {
   AgentConversationBindingRecord,
   AgentIdentityRecord,
@@ -918,6 +918,13 @@ export class SessionService {
   }
 }
 
+/** A failed sign-in: an unknown or deactivated account, or a wrong password. One answer for all three. */
+export class InvalidCredentialsError extends HttpAppError {
+  public constructor() {
+    super('api.context.invalid_param.app_error', 'Invalid login credentials', 400);
+  }
+}
+
 export class AuthService {
   public constructor(
     private readonly users: UserService,
@@ -934,6 +941,15 @@ export class AuthService {
     };
   }
 
+  /**
+   * The key sign-in throttling counts an account under: its ID when the name or email resolves,
+   * so both spellings share one count, otherwise the normalised name that was tried.
+   */
+  public accountKey(loginId: string): string {
+    const normalized = loginId.trim().toLowerCase().slice(0, 320);
+    return this.users.resolveLogin(normalized)?.id ?? `unknown:${normalized}`;
+  }
+
   public async login(loginId: string, password: string, deviceId = ''): Promise<LoginResult> {
     const user = this.users.resolveLogin(loginId);
     // Unknown and disabled accounts still do password work so login timing
@@ -945,7 +961,7 @@ export class AuthService {
         action: 'login.failure',
         metadata: { reason: 'not_found_or_disabled', login_id: loginId }
       });
-      throw badRequest('Invalid login credentials');
+      throw new InvalidCredentialsError();
     }
     const valid = await verifyPassword(password, user.passwordHash);
     if (!valid) {
@@ -954,7 +970,7 @@ export class AuthService {
         action: 'login.failure',
         metadata: { reason: 'bad_password' }
       });
-      throw badRequest('Invalid login credentials');
+      throw new InvalidCredentialsError();
     }
     if (passwordNeedsRehash(user.passwordHash)) await this.users.upgradePasswordHash(user.id, user.passwordHash, password);
     return this.sessions.createSession(user, deviceId);
