@@ -2254,8 +2254,15 @@ export class PostService {
     );
   }
 
+  /**
+   * Earlier versions of a post, for its author and system admins only: an edit often removes
+   * something posted by mistake, which other channel members must not be able to read back.
+   */
   public editHistory(postId: string, actor: UserRecord): PostEditHistoryRecord[] {
-    this.getVisiblePost(postId, actor);
+    const post = this.getVisiblePost(postId, actor);
+    if (post.userId !== actor.id && !isAdmin(actor)) {
+      throw forbidden('Only the author of a post can see its edit history');
+    }
     return this.store.read((state) => state.postEditHistory.filter((entry) => entry.postId === postId));
   }
 }

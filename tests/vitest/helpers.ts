@@ -71,3 +71,28 @@ export async function firstChannelId(app: Pick<ServerApp['app'], 'request'>, tok
   }
   return channel.id;
 }
+
+export async function sendJson(server: Pick<TestServer, 'app'>, token: string, path: string, body: unknown, method = 'POST'): Promise<Response> {
+  return server.app.request(path, { method, headers: bearer(token), body: JSON.stringify(body) });
+}
+
+/** Enrols a member through an invite and signs them in. */
+export async function inviteMember(server: Pick<TestServer, 'app' | 'baseHeaders'>, adminToken: string, username: string): Promise<{ token: string; id: string; password: string }> {
+  const invite = (await (await sendJson(server, adminToken, '/admin/invites', {})).json()) as { code: string };
+  const password = `${username}Password123!`;
+  const signup = await server.app.request('/api/v4/users', {
+    method: 'POST',
+    headers: server.baseHeaders,
+    body: JSON.stringify({ invite_code: invite.code, username, email: `${username}@example.test`, password })
+  });
+  if (signup.status !== 201) throw new Error(`sign-up failed with ${signup.status}`);
+  const user = (await signup.json()) as { id: string };
+  const signedIn = await server.app.request('/api/v4/users/login', {
+    method: 'POST',
+    headers: server.baseHeaders,
+    body: JSON.stringify({ login_id: username, password })
+  });
+  const token = signedIn.headers.get('Token');
+  if (token === null) throw new Error('missing token');
+  return { token, id: user.id, password };
+}

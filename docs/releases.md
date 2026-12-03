@@ -31,6 +31,11 @@ Hermes instructions live in the [client guide](clients.md),
   Guessing is slower than before: one address gets 20 guesses per account per 15
   minutes (20 a minute before), and guesses for one account from many addresses queue
   behind that spacing. See the upgrade notes.
+- **Security: a post's edit history is for its author and system admins.**
+  `GET /api/v4/posts/{post_id}/edit_history` answered any member of the channel, so
+  text that an author had edited out stayed readable. Other members now get `403`, as
+  the upstream server answers for a post that is not the caller's own; the author and
+  system admins read it as before.
 - **Security: IPv6 clients are budgeted by /64.** The per-address request budgets, the
   WebSocket handshake budget and the per-address open-socket ceiling
   (`WEBSOCKET_MAX_CONNECTIONS_PER_SOURCE`) keyed on the full IPv6 address, so a host
