@@ -4159,14 +4159,14 @@ function renderComposer() {
     renderCommandPalette(channel, draft),
     el('textarea', { name: 'message', 'aria-label': 'Message', placeholder: 'Message', value: draft }),
     el('div', { class: 'composer-tools' }, [
-      el('label', { class: 'file-picker', title: 'Attach files' }, [
+      fileUploadsDisabled() ? null : el('label', { class: 'file-picker', title: 'Attach files' }, [
         uiIcon('paperclip'),
         el('span', { class: 'file-picker-text', text: 'Attach files' }),
         el('input', { name: 'files', type: 'file', multiple: true, 'aria-label': 'Attach files' })
       ]),
       renderEmojiPicker(),
       el('button', { type: 'submit', text: 'Send' })
-    ])
+    ].filter(Boolean))
   ].filter(Boolean));
   const fileInput = form.elements.namedItem('files');
   if (fileInput instanceof HTMLInputElement) {
@@ -5441,13 +5441,14 @@ function renderAgents() {
     el('label', { text: 'Agent name' }, [el('input', { name: 'name', value: current.name || 'Hermes Agent' })]),
     el('label', { text: 'Username' }, [el('input', { name: 'username', value: current.username || 'hermes' })]),
     checkboxInput('verified', 'Verified agent', current.verified === true),
-    checkboxInput('can_post', 'Can post messages', current.permissions?.post !== false),
-    checkboxInput('can_files', 'Can attach files', current.permissions?.files !== false),
-    checkboxInput('can_webhooks', 'Can use webhooks', current.permissions?.webhooks !== false),
-    el('label', { text: 'Allowed users' }, [
+    el('div', { class: 'notice', 'data-testid': 'agent-notes-notice', text: 'The settings below are notes for operators. ChatterMost stores them and does not enforce them: what a bot may post, upload and read follows from its channel memberships, the File upload switch in System, and the configuration of the agent itself.' }),
+    checkboxInput('can_post', 'Can post messages (note, not enforced)', current.permissions?.post !== false),
+    checkboxInput('can_files', 'Can attach files (note, not enforced)', current.permissions?.files !== false),
+    checkboxInput('can_webhooks', 'Can use webhooks (note, not enforced)', current.permissions?.webhooks !== false),
+    el('label', { text: 'Allowed users (note, not enforced)' }, [
       el('input', { name: 'allowed_users', placeholder: 'user IDs or usernames, comma separated', value: Array.isArray(current.userAllowlists?.users) ? current.userAllowlists.users.join(', ') : '' })
     ]),
-    el('label', { text: 'No-memory channels' }, [
+    el('label', { text: 'No-memory channels (note, not enforced)' }, [
       el('input', { name: 'no_memory_channels', placeholder: 'channel IDs, comma separated', value: Array.isArray(current.memoryPolicy?.no_memory_channels) ? current.memoryPolicy.no_memory_channels.join(', ') : '' })
     ]),
     el('div', { class: 'button-row' }, [
@@ -5584,6 +5585,11 @@ async function simulateAgentPolicy() {
     setPanelFeedback('agents', 'error', error.message || String(error));
     renderApp();
   }
+}
+
+// True only when the server says uploads are off; a server that sends no setting allows them.
+function fileUploadsDisabled() {
+  return state.clientConfig?.PrivacySettings?.EnableFileAttachments === false;
 }
 
 function privacyValue(name) {

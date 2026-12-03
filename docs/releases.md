@@ -15,6 +15,150 @@ publish a new version only for an intentional distribution change. Client and
 Hermes instructions live in the [client guide](clients.md),
 [Hermes guide](hermes-compatibility.md) and [agent runbook](../AGENTS.md#installation-runbook-for-agents).
 
+## Unreleased
+
+- **Security: sign-in throttling can no longer lock an account out.** Every sign-in
+  attempt, right or wrong and from any address, was counted against the account before
+  the password was checked, so anyone who knew a username (the administrator's is
+  set at installation) could keep that account refused with `429` by sending wrong
+  passwords. Sign-in now counts failed attempts only and refuses a client address only
+  for its own failures: `RATE_LIMIT_LOGIN_ACCOUNT_MAX` (20) failed sign-ins for one
+  account from one address in 15 minutes, or `RATE_LIMIT_LOGIN_SOURCE_MAX` (20) failed
+  sign-ins from one address in a minute. A successful sign-in clears that address's
+  failures for the account. Failures from other addresses never refuse a sign-in: after
+  three recent failures for an account, its password checks are spaced by a wait that
+  doubles from 0.25 to at most 5 seconds, so the owner signs in after a short wait.
+  Guessing is slower than before: one address gets 20 guesses per account per 15
+  minutes (20 a minute before), and guesses for one account from many addresses are
+  each held back by that spacing, by up to 5 seconds. See the upgrade notes.
+- **Security: a post's edit history is for its author and system admins.**
+  `GET /api/v4/posts/{post_id}/edit_history` answered any member of the channel, so
+  text that an author had edited out stayed readable. Other members now get `403`; the
+  author and system admins read it as before.
+- **Security: default channels are found by a stored mark, and channel names are unique
+  per team.** New accounts, invites and bots joined every active channel named
+  `town-square` or `off-topic`, and nothing stopped a second channel from taking one of
+  those names, so a member who created a private `off-topic` had newcomers and bots
+  added to it. The installation's own Town Square and Off-Topic are now marked and
+  found by that mark and their public type. Creating a public or private channel whose
+  name (ignoring case) is `town-square`, `off-topic` or the name of another active
+  channel in the team is refused with `400` and Mattermost's
+  `store.sql_channel.save_channel.exists.app_error`; an archived channel frees its name.
+  A lookup by name returns the active channel, preferring the default. See the upgrade
+  notes for existing duplicates.
+- **Security: the configured bot token is bound to a bot account only, and its name is
+  reserved.** At startup the `HERMES_BOT_TOKEN` was bound to whichever account held
+  `HERMES_BOT_USERNAME`, including a person who had taken that name before the bot was
+  configured; the token then acted as that person. Startup now leaves a person's account
+  alone: it logs `hermes_bot_username_taken`, sets up no bot and removes a token binding
+  an earlier release made (audit entry `bot.token_binding_removed`). New accounts can no
+  longer be named `all`, `channel`, `here` or `system`, and a person cannot sign up or be
+  created with the configured bot's name; bots cannot be created with or renamed to the
+  four reserved words. Existing accounts keep their names and keep working.
+- **Security: the error log names the route, not the request path.** An unexpected
+  error (`unhandled_request_error`) logged the request path, which for an incoming
+  webhook contains its secret. The `path` field now holds the route pattern, such as
+  `/api/v4/webhooks/incoming/:id/:secret`. A webhook whose delivery ever failed with a
+  `500` may have its secret in older logs: rotate it if those logs are shared.
+- **Security: removal from a team also ends memberships of its archived channels.**
+  Removing a member from a team dropped their memberships of the team's active channels
+  only, so posts of an archived channel stayed readable to them by ID. All of the
+  team's channel memberships now go; direct and group conversations are unaffected.
+  Members removed by an earlier release keep such leftover rows until they are added to
+  and removed from the team again.
+- **Security: supervision screens props, file names and channel text, and sees through
+  invisible characters.** Blocked terms were matched against the message text only, as
+  typed. A term in a post's props (for example `props.attachments[].text`), in an
+  attached file's name, in a channel header or purpose, or broken up with zero-width
+  characters or written in full-width letters passed. Screening now covers the message,
+  the string values of the props a client sent and the attached file names, on new posts
+  and edits, compared after NFKC normalisation and without invisible format characters.
+  While pre- or post-moderation is on, a channel name, header or purpose with a blocked
+  term is refused with `400`. Modes, stored terms and the audit-only default are
+  unchanged; an empty stored term still matches everything.
+- **New, off by default: hold every bot post for approval.** With pre-moderation on,
+  `PUT /admin/supervision/policy` with `{"agentRestrictions": {"hold_all_posts": true}}`
+  holds every post by a bot account until a system admin approves it. Nothing changes
+  for agents unless an admin sets it. See the [admin guide](admin-guide.md).
+- **Audit entries record the client address; failed sign-ins no longer record the name
+  that was tried.** The audit record's `ip` field was always empty. Entries written
+  while a request is handled now hold its client address after `TRUSTED_PROXIES`
+  resolution (`GET /api/v4/logs`, and `ipAddress` in the security-events export).
+  `login.failure` entries for unknown accounts stored the submitted `login_id`, which is
+  caller-chosen text and sometimes a password typed into the wrong field; it is no
+  longer stored. Entries written by earlier releases are unchanged. See
+  [privacy](privacy.md#audit-trail).
+- **Native nginx site: `/internal/` is closed and sign-in has a request budget.** The
+  rendered site (`deploy/nginx.conf`, native deployment only) answers `404` for
+  `/internal/`, limits `POST /api/v4/users/login` to 60 requests a minute per address
+  (burst 20, then `429`), and includes a commented example restricting the Prometheus
+  and security-events routes to collector addresses. It takes effect at the next native
+  deployment. Container installations bring their own proxy: see
+  [deployment](deployment.md).
+- **Warning for an undeclared reverse proxy.** With `TRUSTED_PROXIES` empty, the first
+  request that carries `X-Forwarded-For` logs `forwarded_request_without_trusted_proxies`
+  once per process, naming the peer. The header is still ignored; the warning says that
+  rate limits and audit addresses are counting the proxy, not its clients.
+- **The File upload switch is enforced; agent registry settings are labelled as notes.**
+  Several controls in the admin UI were stored and never read. System → **File upload**
+  now does what it says: while it is off, `POST /api/v4/files` answers `501` with
+  Mattermost's `api.file.attachments.disabled.app_error` for everyone and the built-in
+  UI hides the attach control; stored files stay readable. Its stored default is on,
+  which is how every installation behaved. The Agents form's "Can post messages", "Can
+  attach files", "Can use webhooks", "Allowed users" and "No-memory channels" stay
+  unenforced and now say so ("note, not enforced") above and on each control: an agent
+  registry entry is not linked to an account, and enforcing values saved while they did
+  nothing could stop bots that work today.
+- **Security: stored preferences are capped at 1 MiB per account.** An account could
+  store about 40 MB of preferences (2,000 entries of 20,000 characters), all held in
+  the shared runtime state. A write that would take an account's preferences (category,
+  name and value text together) past 1 MiB is refused with `400`; official clients
+  store a few kilobytes. An account that already holds more keeps it, and can replace
+  or delete entries but not grow.
+- **Security: IPv6 clients are budgeted by /64.** The per-address request budgets, the
+  WebSocket handshake budget and the per-address open-socket ceiling
+  (`WEBSOCKET_MAX_CONNECTIONS_PER_SOURCE`) keyed on the full IPv6 address, so a host
+  holding a /64 got a fresh budget for every address it used. They now key on the /64
+  network; IPv4 clients are unchanged. Several IPv6 clients in one /64 (one household or
+  one host's containers) now share those budgets.
+
+### Upgrade notes for the unreleased changes
+
+- **Sign-in limits changed meaning; the settings keep their names and defaults.**
+  `RATE_LIMIT_LOGIN_ACCOUNT_MAX` was sign-in attempts per account per minute from all
+  addresses together; it is now failed sign-ins for one account from one client address
+  in 15 minutes. `RATE_LIMIT_LOGIN_SOURCE_MAX` was sign-in requests per address per
+  minute; for sign-in it now counts failed attempts only (successful sign-ins no longer
+  spend it, and sign-in requests fall under the general 240 a minute per address). It
+  is unchanged as the request budget of sign-up, password change and password reset.
+  No setting needs to change. A client that retries a wrong password in a loop is
+  refused after 20 failures for up to 15 minutes instead of one minute, and a sign-in
+  for an account under a guessing attack may take up to 5 seconds longer.
+- **Channels that already share a name keep working.** At its first start this release
+  marks, for each default name, the oldest public channel with that name in the default
+  team (the one the installation created). No channel is renamed, merged or removed, and
+  channels that share a name stay reachable by ID. When any exist, startup logs
+  `channels_share_a_name` with their IDs (no names). Review those channels: a private
+  channel named `off-topic` or `town-square` may hold members who were added to it
+  automatically by an earlier release, and invites created before the upgrade still list
+  the channels they were created with. Clients that create channels must now pick a name
+  that is free in the team; the built-in UI shows the error and keeps the form.
+- **If a person holds the bot's name, the bot token stops working until you choose
+  another name.** This only affects an installation where `HERMES_BOT_USERNAME` (default
+  `hermes`) is the username of a person's account. Look for `hermes_bot_username_taken`
+  in the log after the upgrade; if it is there, set `HERMES_BOT_USERNAME` to a free name
+  and restart, or create the bot in the admin UI and give Hermes its token. An
+  installation whose bot account was created by the server is unaffected.
+- **Supervision holds more than before when pre- or post-moderation is on.** Posts whose
+  props or attachment names contain a blocked term, or that hide one behind invisible or
+  full-width characters, are now held, and members can no longer put a blocked term in a
+  channel header or purpose. Installations in the default audit-only mode see no change.
+- **Check System → File upload before upgrading.** If it was ever switched off, uploads
+  kept working until now and stop with this release. Switch it on to keep them.
+- With `ENABLE_DISTRIBUTED_RATE_LIMIT=true` the sign-in counters live in Redis under
+  `chattermost:sign-in:*` keys (digests only). Counters of the previous scheme expire on
+  their own within a minute.
+
 ## Changes in 0.12.3
 
 Released 2026-12-02. A rebuild patch release of 0.12.2 with no behaviour, data, schema

@@ -3,15 +3,16 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { createServerApp, type ServerApp } from '../../src/server/app.js';
-import { loadEnv } from '../../src/server/env.js';
+import { loadEnv, type AppEnv } from '../../src/server/env.js';
 
 export type TestServer = ServerApp & {
   baseHeaders: HeadersInit;
 };
 
-export async function createTestServer(overrides: Record<string, string | undefined> = {}): Promise<TestServer> {
+/** The settings a test server runs with, on fresh temporary file directories. */
+export async function loadTestEnv(overrides: Record<string, string | undefined> = {}): Promise<AppEnv> {
   const root = await mkdtemp(path.join(os.tmpdir(), 'chattermost-test-'));
-  const env = loadEnv({
+  return loadEnv({
     enforceFileMode: false,
     overrides: {
       NODE_ENV: 'test',
@@ -29,7 +30,15 @@ export async function createTestServer(overrides: Record<string, string | undefi
       ...overrides
     }
   });
-  const server = await createServerApp(env, { storePath: null });
+}
+
+/**
+ * A server on an in-memory store. Sign-in waits are skipped unless `signInDelay` is given, so a
+ * test that fails several sign-ins for one account does not sleep.
+ */
+export async function createTestServer(overrides: Record<string, string | undefined> = {}, options: { signInDelay?: (milliseconds: number) => Promise<void> } = {}): Promise<TestServer> {
+  const env = await loadTestEnv(overrides);
+  const server = await createServerApp(env, { storePath: null, signInDelay: options.signInDelay ?? (() => Promise.resolve()) });
   return { ...server, baseHeaders: { 'Content-Type': 'application/json' } };
 }
 
@@ -66,4 +75,29 @@ export async function firstChannelId(app: Pick<ServerApp['app'], 'request'>, tok
     throw new Error('missing channel');
   }
   return channel.id;
+}
+
+export async function sendJson(server: Pick<TestServer, 'app'>, token: string, path: string, body: unknown, method = 'POST'): Promise<Response> {
+  return server.app.request(path, { method, headers: bearer(token), body: JSON.stringify(body) });
+}
+
+/** Enrols a member through an invite and signs them in. */
+export async function inviteMember(server: Pick<TestServer, 'app' | 'baseHeaders'>, adminToken: string, username: string): Promise<{ token: string; id: string; password: string }> {
+  const invite = (await (await sendJson(server, adminToken, '/admin/invites', {})).json()) as { code: string };
+  const password = `${username}Password123!`;
+  const signup = await server.app.request('/api/v4/users', {
+    method: 'POST',
+    headers: server.baseHeaders,
+    body: JSON.stringify({ invite_code: invite.code, username, email: `${username}@example.test`, password })
+  });
+  if (signup.status !== 201) throw new Error(`sign-up failed with ${signup.status}`);
+  const user = (await signup.json()) as { id: string };
+  const signedIn = await server.app.request('/api/v4/users/login', {
+    method: 'POST',
+    headers: server.baseHeaders,
+    body: JSON.stringify({ login_id: username, password })
+  });
+  const token = signedIn.headers.get('Token');
+  if (token === null) throw new Error('missing token');
+  return { token, id: user.id, password };
 }

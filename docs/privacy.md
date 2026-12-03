@@ -28,7 +28,12 @@ Explicit credentials fail closed: an invalid `Authorization` header is never all
 
 Audit logs record authentication, token, invite, admin, moderation, file, reaction,
 and agent actions. They are meant to capture operational events rather than full
-message bodies. The in-store audit log retains at most 2,000 records, dropping
+message bodies. Each entry written while a request is handled records that request's
+client address (after `TRUSTED_PROXIES` resolution), so a sign-in or an admin action
+can be traced to where it came from; entries from startup and scheduled work have
+none. A failed sign-in records the address and the reason, never the name or password
+that was tried. System admins read the entries through `GET /api/v4/logs`, and the
+security-events export carries the address as `ipAddress`. The in-store audit log retains at most 2,000 records, dropping
 older entries as new ones arrive. Arrange private external collection/retention
 when needed; installation backups retain the audit state at their recovery point.
 

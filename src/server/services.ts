@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { createChatIdentity } from './oathweave.js';
 import path from 'node:path';
 
-import { badRequest, conflict, createId, forbidden, notFound, nowMs, unauthorized, type JsonRecord, type MattermostAutocompleteSuggestion, type MattermostChannelType, type MattermostCommandResponse, type MattermostUserStatus, type WebSocketBroadcast, type WebSocketEventEnvelope, type WebSocketResponseFrame } from '../shared/mattermost.js';
+import { HttpAppError, badRequest, conflict, createId, forbidden, notFound, nowMs, unauthorized, type JsonRecord, type MattermostAutocompleteSuggestion, type MattermostChannelType, type MattermostCommandResponse, type MattermostUserStatus, type WebSocketBroadcast, type WebSocketEventEnvelope, type WebSocketResponseFrame } from '../shared/mattermost.js';
 import type {
   AgentConversationBindingRecord,
   AgentIdentityRecord,
@@ -38,6 +38,7 @@ import type { AppEnv } from './env.js';
 import { resolveDataPath } from './env.js';
 import { toMattermostFileInfo, toMattermostPost, toMattermostReaction } from './mappers.js';
 import { dummyPasswordHash, hashPassword, hashSessionToken, hashToken, passwordNeedsRehash, sanitizeFilename, createSecretToken, verifyPassword } from './security.js';
+import { currentClientAddress } from './request-client.js';
 import type { StateStore } from './store.js';
 
 export type AuthContext = {
@@ -74,6 +75,15 @@ export type UploadInput = {
 const allowedUploadMimeTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'text/plain']);
 const auditOutboxRetention = 2000;
 const MAX_PREFERENCES_PER_USER = 2000;
+/**
+ * The most one account's preferences may hold in total (category, name and value text). Official
+ * clients store a few kilobytes of themes, sidebar state and flags, far below this.
+ */
+export const MAX_PREFERENCE_BYTES_PER_USER = 1024 * 1024;
+
+function preferenceBytes(preference: Pick<PreferenceRecord, 'category' | 'name' | 'value'>): number {
+  return Buffer.byteLength(preference.category) + Buffer.byteLength(preference.name) + Buffer.byteLength(preference.value);
+}
 
 export const HERMES_GATEWAY_COMMANDS = [
   { trigger: 'help', description: 'Show available Hermes commands', hint: '' },
@@ -180,7 +190,8 @@ export class AuditLogService {
       actorUserId: input.actorUserId ?? null,
       action: input.action,
       targetId: input.targetId ?? null,
-      ip: input.ip ?? null,
+      // Captured now: the event is published later, possibly while another request is handled.
+      ip: input.ip === undefined ? currentClientAddress() ?? null : input.ip,
       metadata: input.metadata ?? {}
     };
     state.auditOutbox.unshift(event);
@@ -248,6 +259,10 @@ export class AuditLogService {
   }
 }
 
+/**
+ * Appends an audit entry. Without an explicit `ip` it records the client address of the request
+ * being handled (none for startup and scheduled work); pass `null` to record none.
+ */
 export function appendAuditLog(
   state: StoreState,
   input: { actorUserId?: string | null; action: string; targetId?: string | null; ip?: string | null; metadata?: JsonRecord },
@@ -261,7 +276,7 @@ export function appendAuditLog(
     actorUserId: input.actorUserId ?? null,
     action: input.action,
     targetId: input.targetId ?? null,
-    ip: input.ip ?? null,
+    ip: input.ip === undefined ? currentClientAddress() ?? null : input.ip,
     metadata: input.metadata ?? {}
   };
   state.auditLogs.unshift(entry);
@@ -331,6 +346,28 @@ export class PrivacySettingsService {
 }
 
 const CHANNEL_WIDE_MENTIONS = new Set(['channel', 'all', 'here']);
+/** Names no new account may take: the channel-wide mention words and the system's own name. */
+const RESERVED_USERNAMES: ReadonlySet<string> = new Set(['all', 'channel', 'here', 'system']);
+
+/**
+ * Refuses a name for a new or renamed account. Nobody may take a reserved word, and a person may
+ * not take the configured bot's name: the bot token is bound to the account with that name.
+ * Accounts that already hold such a name keep it and keep working.
+ */
+export function assertUsernameAllowed(username: string, env: Pick<AppEnv, 'HERMES_BOT_USERNAME'>, kind: 'person' | 'bot'): void {
+  const normalized = username.toLowerCase();
+  if (RESERVED_USERNAMES.has(normalized) || (kind === 'person' && normalized === env.HERMES_BOT_USERNAME.toLowerCase())) {
+    throw badRequest('Username is reserved');
+  }
+}
+
+/** The channels a new installation creates for everyone. */
+const DEFAULT_CHANNELS = [
+  { name: 'town-square', displayName: 'Town Square' },
+  { name: 'off-topic', displayName: 'Off-Topic' }
+] as const;
+/** Names only the installation itself may give a channel. */
+const RESERVED_CHANNEL_NAMES: ReadonlySet<string> = new Set(DEFAULT_CHANNELS.map((channel) => channel.name));
 /** Advertised in the client config: members' msg_count and mention_count follow published posts. */
 const CHANNEL_READ_STATE = 'mentions-v1';
 
@@ -558,11 +595,14 @@ export class UserService {
       email: this.env.ADMIN_EMAIL,
       password: this.env.ADMIN_PASSWORD,
       role: 'system_admin system_user',
-      actorUserId: null
+      actorUserId: null,
+      operatorNamed: true
     }, this.env.ADMIN_INITIAL_ID);
   }
 
-  public async createUser(input: { username: string; email: string; password: string; role: string; actorUserId: string | null; isBot?: boolean; botDescription?: string }, initialId?: string): Promise<UserRecord> {
+  /** `operatorNamed` is for the accounts the installation's own settings name (the first admin and the bot). */
+  public async createUser(input: { username: string; email: string; password: string; role: string; actorUserId: string | null; isBot?: boolean; botDescription?: string; operatorNamed?: boolean }, initialId?: string): Promise<UserRecord> {
+    if (input.operatorNamed !== true) assertUsernameAllowed(input.username, this.env, input.isBot === true ? 'bot' : 'person');
     const normalizedUsername = input.username.toLowerCase();
     const normalizedEmail = input.email.toLowerCase();
     const now = nowMs();
@@ -918,6 +958,13 @@ export class SessionService {
   }
 }
 
+/** A failed sign-in: an unknown or deactivated account, or a wrong password. One answer for all three. */
+export class InvalidCredentialsError extends HttpAppError {
+  public constructor() {
+    super('api.context.invalid_param.app_error', 'Invalid login credentials', 400);
+  }
+}
+
 export class AuthService {
   public constructor(
     private readonly users: UserService,
@@ -934,6 +981,15 @@ export class AuthService {
     };
   }
 
+  /**
+   * The key sign-in throttling counts an account under: its ID when the name or email resolves,
+   * so both spellings share one count, otherwise the normalised name that was tried.
+   */
+  public accountKey(loginId: string): string {
+    const normalized = loginId.trim().toLowerCase().slice(0, 320);
+    return this.users.resolveLogin(normalized)?.id ?? `unknown:${normalized}`;
+  }
+
   public async login(loginId: string, password: string, deviceId = ''): Promise<LoginResult> {
     const user = this.users.resolveLogin(loginId);
     // Unknown and disabled accounts still do password work so login timing
@@ -943,9 +999,11 @@ export class AuthService {
       await verifyPassword(password, dummyHash);
       await this.auditLog.record({
         action: 'login.failure',
-        metadata: { reason: 'not_found_or_disabled', login_id: loginId }
+        // The name that was tried is not recorded: it is the caller's text, and people type
+        // passwords into the wrong field.
+        metadata: { reason: 'not_found_or_disabled' }
       });
-      throw badRequest('Invalid login credentials');
+      throw new InvalidCredentialsError();
     }
     const valid = await verifyPassword(password, user.passwordHash);
     if (!valid) {
@@ -954,7 +1012,7 @@ export class AuthService {
         action: 'login.failure',
         metadata: { reason: 'bad_password' }
       });
-      throw badRequest('Invalid login credentials');
+      throw new InvalidCredentialsError();
     }
     if (passwordNeedsRehash(user.passwordHash)) await this.users.upgradePasswordHash(user.id, user.passwordHash, password);
     return this.sessions.createSession(user, deviceId);
@@ -1036,6 +1094,7 @@ export class InviteService {
     if (!usable(this.store.read((state) => state.inviteCodes.find((entry) => entry.codeHash === hash)))) {
       throw badRequest('Invite code is invalid or expired');
     }
+    assertUsernameAllowed(normalizedUsername, this.env, 'person');
     const passwordHash = await hashPassword(input.password);
     const enrolled = await this.store.write((state) => {
       const candidate = state.inviteCodes.find((entry) => entry.codeHash === hash);
@@ -1273,11 +1332,9 @@ export class TeamService {
       if (member === undefined) throw notFound('Team member');
       member.deleteAt = now;
       member.updateAt = now;
-      const teamChannelIds = new Set(
-        state.channels
-          .filter((channel) => channel.teamId === teamId && channel.deleteAt === 0)
-          .map((channel) => channel.id)
-      );
+      // Archived channels too: a membership left there would keep the removed member's access
+      // to the channel's history through every route that checks membership alone.
+      const teamChannelIds = new Set(state.channels.filter((channel) => channel.teamId === teamId).map((channel) => channel.id));
       state.channelMembers = state.channelMembers.filter(
         (channelMember) => !(channelMember.userId === userId && teamChannelIds.has(channelMember.channelId))
       );
@@ -1308,35 +1365,63 @@ export class ChannelService {
 
   public constructor(
     private readonly store: StateStore,
-    private readonly hub: WebSocketHub
+    private readonly hub: WebSocketHub,
+    private readonly supervision?: SupervisionService
   ) {
     this.searchIndex = new ChannelSearchIndex(() => this.store.read((state) => state.channels));
   }
 
+  /**
+   * A channel's name, header and purpose are shown to every member and have no approval step, so
+   * while supervision holds posts a blocked term in them is refused outright.
+   */
+  private assertChannelTextAllowed(texts: readonly (string | undefined)[]): void {
+    if (this.supervision?.blocks(texts.filter((text): text is string => text !== undefined)) === true) {
+      throw badRequest('Channel name, header or purpose contains a term blocked by supervision');
+    }
+  }
+
+  /**
+   * The channels every new account and bot joins: the public channels this installation marked
+   * as its defaults. A channel that merely carries a default's name is not one.
+   */
   public defaultChannelIds(): string[] {
     return this.store.read((state) => {
       const activeTeamIds = new Set(state.teams.filter((team) => team.deleteAt === 0).map((team) => team.id));
       return state.channels
-        .filter(
-          (channel) =>
-            channel.deleteAt === 0 &&
-            activeTeamIds.has(channel.teamId) &&
-            ['town-square', 'off-topic'].includes(channel.name)
-        )
+        .filter((channel) => channel.defaultChannel === true && channel.type === 'O' && channel.deleteAt === 0 && activeTeamIds.has(channel.teamId))
         .map((channel) => channel.id);
     });
   }
 
+  /**
+   * Creates the default channels of a new installation and marks them. An installation from an
+   * earlier release has none marked yet: for each default name its oldest public channel in the
+   * default team is the one the installation created, so that one is marked (archived or not;
+   * an archived default is not recreated). Later channels that reuse the name are left alone.
+   */
   public async ensureDefaultChannels(teamId: string, creatorId: string): Promise<ChannelRecord[]> {
     const channels: ChannelRecord[] = [];
-    for (const channel of [
-      { name: 'town-square', displayName: 'Town Square' },
-      { name: 'off-topic', displayName: 'Off-Topic' }
-    ]) {
-      const existing = this.store.read((state) => state.channels.find((candidate) => candidate.name === channel.name) ?? null);
-      if (existing !== null) {
-        channels.push(existing);
+    for (const channel of DEFAULT_CHANNELS) {
+      const find = (state: Readonly<StoreState>, marked: boolean): ChannelRecord | undefined =>
+        state.channels
+          .filter((candidate) => candidate.teamId === teamId && candidate.type === 'O' && candidate.name === channel.name && (!marked || candidate.defaultChannel === true))
+          .reduce<ChannelRecord | undefined>((oldest, candidate) => (oldest === undefined || candidate.createAt < oldest.createAt ? candidate : oldest), undefined);
+      const marked = this.store.read((state) => find(state, true));
+      if (marked !== undefined) {
+        channels.push(marked);
         continue;
+      }
+      if (this.store.read((state) => find(state, false)) !== undefined) {
+        const adopted = await this.store.write((state) => {
+          const existing = find(state, false);
+          if (existing !== undefined) existing.defaultChannel = true;
+          return existing;
+        });
+        if (adopted !== undefined) {
+          channels.push(adopted);
+          continue;
+        }
       }
       channels.push(
         await this.createChannel({
@@ -1346,11 +1431,25 @@ export class ChannelService {
           name: channel.name,
           displayName: channel.displayName,
           header: '',
-          purpose: ''
+          purpose: '',
+          defaultChannel: true
         })
       );
     }
     return channels;
+  }
+
+  /** Channel IDs of active team channels that share a team and name with another one. */
+  public duplicateNameChannelIds(): string[] {
+    return this.store.read((state) => {
+      const byName = new Map<string, string[]>();
+      for (const channel of state.channels) {
+        if (channel.deleteAt > 0 || (channel.type !== 'O' && channel.type !== 'P')) continue;
+        const key = `${channel.teamId}\u0000${channel.name.toLowerCase()}`;
+        byName.set(key, [...(byName.get(key) ?? []), channel.id]);
+      }
+      return [...byName.values()].filter((ids) => ids.length > 1).flat();
+    });
   }
 
   public getChannel(channelId: string): ChannelRecord {
@@ -1361,9 +1460,14 @@ export class ChannelService {
     return channel;
   }
 
+  /**
+   * The active channel with this name in the team. Names are unique for new channels; where
+   * earlier data holds several, the installation's default wins, then the oldest.
+   */
   public getByName(teamId: string, name: string): ChannelRecord {
-    const channel = this.store.read((state) => state.channels.find((candidate) => candidate.teamId === teamId && candidate.name === name));
-    if (channel === undefined || channel.deleteAt > 0) {
+    const matches = this.store.read((state) => state.channels.filter((candidate) => candidate.teamId === teamId && candidate.name === name && candidate.deleteAt === 0));
+    const channel = matches.find((candidate) => candidate.defaultChannel === true) ?? matches[0];
+    if (channel === undefined) {
       throw notFound('Channel');
     }
     return channel;
@@ -1409,7 +1513,7 @@ export class ChannelService {
     return this.store.read((state) => state.teamMembers.some((member) => member.teamId === teamId && member.userId === userId && member.deleteAt === 0));
   }
 
-  public async createChannel(input: { creatorId: string; teamId: string; type: MattermostChannelType; name: string; displayName: string; header: string; purpose: string; actor?: UserRecord }): Promise<ChannelRecord> {
+  public async createChannel(input: { creatorId: string; teamId: string; type: MattermostChannelType; name: string; displayName: string; header: string; purpose: string; actor?: UserRecord; defaultChannel?: boolean }): Promise<ChannelRecord> {
     const now = nowMs();
     const channel: ChannelRecord = {
       id: createId(),
@@ -1427,8 +1531,15 @@ export class ChannelService {
       extraUpdateAt: 0,
       creatorId: input.creatorId,
       agentPolicy: {},
-      retentionDays: null
+      retentionDays: null,
+      ...(input.defaultChannel === true ? { defaultChannel: true } : {})
     };
+    const teamChannel = input.type === 'O' || input.type === 'P';
+    if (input.actor !== undefined) this.assertChannelTextAllowed([input.name, input.displayName, input.header, input.purpose]);
+    if (input.actor !== undefined && teamChannel && RESERVED_CHANNEL_NAMES.has(input.name.toLowerCase())) {
+      // The default channels' names stay theirs, even while a default is archived.
+      throw channelNameTaken();
+    }
     if (input.actor !== undefined && (input.type === 'D' || input.type === 'G')) {
       // A caller-named conversation would be found by direct() later and handed to the people it
       // names, with its creator still a member. Only direct() may create these.
@@ -1450,6 +1561,12 @@ export class ChannelService {
           )
         ) {
           throw forbidden('You must be a member of the team to create a channel in it');
+        }
+        // One active channel per name in a team, as upstream: a name identifies a channel in
+        // URLs and lookups. Checked in the same write, so two requests cannot both pass.
+        const name = input.name.toLowerCase();
+        if (state.channels.some((candidate) => candidate.teamId === input.teamId && candidate.deleteAt === 0 && (candidate.type === 'O' || candidate.type === 'P') && candidate.name.toLowerCase() === name)) {
+          throw channelNameTaken();
         }
       }
       state.channels.push(channel);
@@ -1485,6 +1602,7 @@ export class ChannelService {
     if (patch.displayName !== undefined) {
       this.requireChannelManager(channelId, actor);
     }
+    this.assertChannelTextAllowed([patch.displayName, patch.header, patch.purpose]);
     const updated = await this.store.write((state) => {
       const channel = state.channels.find((candidate) => candidate.id === channelId);
       if (channel === undefined) {
@@ -1732,6 +1850,11 @@ export class ChannelService {
   }
 }
 
+/** Mattermost's error for a channel name that is already used in the team; clients recognise its ID. */
+function channelNameTaken(): HttpAppError {
+  return new HttpAppError('store.sql_channel.save_channel.exists.app_error', 'A channel with that name already exists on the same team', 400);
+}
+
 /** Audits a channel retention change in the same write, with the old and new limits. */
 function recordRetentionChange(state: StoreState, channel: ChannelRecord, previous: number | null, actor: UserRecord): void {
   if (previous === channel.retentionDays) return;
@@ -1973,7 +2096,7 @@ export class PostService {
         })
       )
     );
-    const lifecycleState = this.supervision.initialLifecycleState(input.message);
+    const lifecycleState = this.supervision.initialLifecycleState({ message: input.message, props: input.props ?? {}, fileNames: attachedFiles.map((file) => file.name), author: input.actor });
     const now = nowMs();
     const postId = createId();
     const post: PostRecord = {
@@ -2100,7 +2223,18 @@ export class PostService {
               }) ?? []
             )
           );
-    const heldState = patch.message === undefined ? 'approved' : this.supervision.initialLifecycleState(patch.message);
+    // An edit is screened with what the post will show afterwards: its new text, its props (which
+    // an edit cannot change) and the names of the files it keeps or gains.
+    const heldState =
+      patch.message === undefined && attachedFiles === null
+        ? 'approved'
+        : this.supervision.initialLifecycleState({
+            message: patch.message ?? existing.message,
+            props: existing.props,
+            fileNames: attachedFiles?.map((file) => file.name) ?? [],
+            // The post's author decides, not whoever edits it (an admin may edit a bot's post).
+            author: { isBot: this.store.read((state) => state.users.find((user) => user.id === existing.userId)?.isBot ?? false) }
+          });
     const updated = await this.store.write((state) => {
       const post = state.posts.find((candidate) => candidate.id === postId);
       if (post === undefined) {
@@ -2117,10 +2251,10 @@ export class PostService {
         post.message = patch.message;
         post.hashtags = extractHashtags(patch.message).join(' ');
         post.metadata = { ...post.metadata, mentions: extractMentions(patch.message) };
-        // An edit is screened like a new post, so approved text cannot be swapped for held text.
-        // An edit never releases a post that is already held: only a moderator does that.
-        if (post.lifecycleState === 'approved' && heldState !== 'approved') post.lifecycleState = heldState;
       }
+      // An edit is screened like a new post, so approved content cannot be swapped for held content.
+      // An edit never releases a post that is already held: only a moderator does that.
+      if (post.lifecycleState === 'approved' && heldState !== 'approved') post.lifecycleState = heldState;
       if (patch.isPinned !== undefined) {
         post.isPinned = patch.isPinned;
       }
@@ -2238,8 +2372,15 @@ export class PostService {
     );
   }
 
+  /**
+   * Earlier versions of a post, for its author and system admins only: an edit often removes
+   * something posted by mistake, which other channel members must not be able to read back.
+   */
   public editHistory(postId: string, actor: UserRecord): PostEditHistoryRecord[] {
-    this.getVisiblePost(postId, actor);
+    const post = this.getVisiblePost(postId, actor);
+    if (post.userId !== actor.id && !isAdmin(actor)) {
+      throw forbidden('Only the author of a post can see its edit history');
+    }
     return this.store.read((state) => state.postEditHistory.filter((entry) => entry.postId === postId));
   }
 }
@@ -2441,6 +2582,11 @@ export class FileService {
   ) {}
 
   public async storeFile(input: UploadInput): Promise<FileInfoRecord> {
+    // The System console's "File upload" switch. Off refuses every new upload, as upstream does;
+    // files already stored stay readable.
+    if (!this.store.read((state) => state.privacySettings.enableFileAttachments)) {
+      throw new HttpAppError('api.file.attachments.disabled.app_error', 'File attachments have been disabled on this server.', 501);
+    }
     this.channels.assertMember(input.channelId, input.userId);
     this.channels.getChannel(input.channelId);
     if (input.bytes.byteLength > 25 * 1024 * 1024) {
@@ -2936,6 +3082,19 @@ export class PreferenceService {
       const known = new Set(state.preferences.filter((candidate) => candidate.userId === userId).map((candidate) => `${candidate.category}\u0000${candidate.name}`));
       for (const preference of preferences) known.add(`${preference.category}\u0000${preference.name}`);
       if (known.size > MAX_PREFERENCES_PER_USER) throw badRequest('Too many stored preferences');
+      // Later entries for the same key win, as they do below. An account already over the limit
+      // may still shrink or replace what it holds; it cannot grow further.
+      const incoming = new Map(preferences.map((preference) => [`${preference.category}\u0000${preference.name}`, preference]));
+      let storedBytes = 0;
+      let nextBytes = 0;
+      for (const candidate of state.preferences) {
+        if (candidate.userId !== userId) continue;
+        const bytes = preferenceBytes(candidate);
+        storedBytes += bytes;
+        if (!incoming.has(`${candidate.category}\u0000${candidate.name}`)) nextBytes += bytes;
+      }
+      for (const preference of incoming.values()) nextBytes += preferenceBytes(preference);
+      if (nextBytes > MAX_PREFERENCE_BYTES_PER_USER && nextBytes > storedBytes) throw badRequest('Stored preferences are too large');
       for (const preference of preferences) {
         const existing = state.preferences.find((candidate) => candidate.userId === userId && candidate.category === preference.category && candidate.name === preference.name);
         if (existing === undefined) {
@@ -3028,6 +3187,22 @@ export class BotService {
       return null;
     }
     const existing = this.users.findByUsername(this.env.HERMES_BOT_USERNAME);
+    if (existing !== null && !existing.isBot) {
+      // The name belongs to a person. Binding the bot token to it would let the token act as
+      // that person, so the bot is not set up, and a binding an earlier release made is removed.
+      const removed = await this.store.write((state) => {
+        const before = state.bots.length;
+        state.bots = state.bots.filter((bot) => bot.userId !== existing.id);
+        const count = before - state.bots.length;
+        if (count > 0) appendAuditLog(state, { action: 'bot.token_binding_removed', targetId: existing.id, metadata: { reason: 'not_a_bot_account' } });
+        return count;
+      });
+      if (removed > 0) this.hub.closeUnauthorized();
+      process.stderr.write(
+        JSON.stringify({ level: 'error', message: 'hermes_bot_username_taken', user_id: existing.id, removed_token_bindings: removed, action: 'Set HERMES_BOT_USERNAME to a free name, or create the bot in the admin UI' }) + '\n'
+      );
+      return null;
+    }
     const botUser =
       existing ??
       (await this.users.createUser({
@@ -3037,7 +3212,8 @@ export class BotService {
         role: 'system_user',
         actorUserId: null,
         isBot: true,
-        botDescription: this.env.HERMES_BOT_DISPLAY_NAME
+        botDescription: this.env.HERMES_BOT_DISPLAY_NAME,
+        operatorNamed: true
       }));
     const now = nowMs();
     await this.store.write((state) => {
@@ -3091,6 +3267,7 @@ export class BotService {
         throw conflict('Username belongs to a non-bot account');
       }
       if (user === undefined) {
+        assertUsernameAllowed(normalizedUsername, this.env, 'bot');
         const email = `${normalizedUsername}@bot.localhost`;
         if (state.users.some((candidate) => candidate.email === email)) {
           throw conflict('Email already exists');
@@ -3210,6 +3387,7 @@ export class BotService {
       ) {
         throw conflict('Username already exists');
       }
+      if (user.username !== normalizedUsername) assertUsernameAllowed(normalizedUsername, this.env, 'bot');
       if (user.email.toLowerCase().endsWith('@bot.localhost')) {
         const syntheticEmail = `${normalizedUsername}@bot.localhost`;
         if (state.users.some((candidate) => candidate.id !== botUserId && candidate.email.toLowerCase() === syntheticEmail)) {
@@ -3281,6 +3459,56 @@ export class BotService {
   }
 }
 
+/**
+ * Post props only the server sets (webhook origin and execution attribution). Clients cannot send
+ * them, and supervision does not screen them: they name accounts and labels, not message content.
+ */
+export const SERVER_SET_POST_PROPS: readonly string[] = ['from_webhook', 'webhook_id', 'webhook_label', 'webhook_owner_id', 'webhook_owner_username', 'hive_execution'];
+
+/**
+ * Text as supervision compares it: compatibility-normalised (NFKC, so full-width and ligature
+ * forms equal their plain letters), without invisible format characters and variation selectors
+ * (zero-width spaces and joiners, soft hyphens, direction marks), and lower-cased.
+ */
+export function supervisionText(value: string): string {
+  return value.normalize('NFKC').replace(/[\p{Cf}\u034f\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '').toLowerCase();
+}
+
+/** Normalised blocked terms per stored list, which is replaced (never edited) when the policy changes. */
+const normalisedTerms = new WeakMap<readonly string[], string[]>();
+
+function containsBlockedTerm(terms: readonly string[], texts: readonly string[]): boolean {
+  let needles = normalisedTerms.get(terms);
+  if (needles === undefined) {
+    // A term that is empty as stored matches everything, as it always did. One that only becomes
+    // empty when normalised (invisible characters alone) is ignored rather than matching everything.
+    needles = terms.map((term) => (term === '' ? '' : supervisionText(term) || null)).filter((term): term is string => term !== null);
+    normalisedTerms.set(terms, needles);
+  }
+  if (needles.length === 0) return false;
+  return texts.some((text) => {
+    const haystack = supervisionText(text);
+    return needles.some((needle) => haystack.includes(needle));
+  });
+}
+
+/** The string values in a post's props that a client may display, at any depth (bounded). */
+function screenedPropText(props: JsonRecord): string[] {
+  const found: string[] = [];
+  let visited = 0;
+  const visit = (value: unknown, depth: number): void => {
+    visited += 1;
+    if (visited > 10_000 || depth > 16) return;
+    if (typeof value === 'string') found.push(value);
+    else if (Array.isArray(value)) for (const item of value) visit(item, depth + 1);
+    else if (typeof value === 'object' && value !== null) for (const item of Object.values(value)) visit(item, depth + 1);
+  };
+  for (const [key, value] of Object.entries(props)) {
+    if (!SERVER_SET_POST_PROPS.includes(key)) visit(value, 0);
+  }
+  return found;
+}
+
 export class SupervisionService {
   public constructor(
     private readonly store: StateStore,
@@ -3309,12 +3537,33 @@ export class SupervisionService {
     return updated;
   }
 
-  public initialLifecycleState(message: string): PostRecord['lifecycleState'] {
+  /**
+   * True when supervision would stop this text from being published as it is: a blocked term
+   * occurs in it while the mode holds posts (pre- or post-moderation). Used for text that has no
+   * approval step, such as a channel's name, header and purpose.
+   */
+  public blocks(texts: readonly string[]): boolean {
+    const policy = this.getPolicy();
+    return (policy.mode === 'pre_moderation' || policy.mode === 'post_moderation') && containsBlockedTerm(policy.blockedTerms, texts);
+  }
+
+  /**
+   * The state a new or edited post starts in. Everything a client can show is screened: the
+   * message, the string values of its props (attachments, fields, a display-name override) and the
+   * names of its attached files, after normalisation, so a blocked term cannot be hidden in a
+   * prop or behind invisible characters. With `agentRestrictions.hold_all_posts` set, pre-moderation
+   * also holds every post by a bot account until a moderator approves it (off unless set).
+   */
+  public initialLifecycleState(content: string | { message: string; props?: JsonRecord; fileNames?: readonly string[]; author?: Pick<UserRecord, 'isBot'> }): PostRecord['lifecycleState'] {
+    const input = typeof content === 'string' ? { message: content } : content;
     const policy = this.getPolicy();
     if (policy.mode === 'disabled') {
       return 'approved';
     }
-    const blocked = policy.blockedTerms.some((term) => message.toLowerCase().includes(term.toLowerCase()));
+    if (policy.mode === 'pre_moderation' && input.author?.isBot === true && policy.agentRestrictions.hold_all_posts === true) {
+      return 'submitted';
+    }
+    const blocked = containsBlockedTerm(policy.blockedTerms, [input.message, ...screenedPropText(input.props ?? {}), ...(input.fileNames ?? [])]);
     if (policy.mode === 'pre_moderation' && blocked) {
       return 'submitted';
     }
@@ -3477,7 +3726,8 @@ export class AgentService {
    * Reports what the enforced rules would do for an agent (or user) posting in a channel: the channel
    * must exist and not be archived, and the poster must be a member. It also reports who would see
    * the post, the supervision mode and the channel retention limit. Agent registry permissions,
-   * routing, memory flags and allowlists are recorded but not enforced, so they never change the result.
+   * routing, memory flags and allowlists are operator notes: recorded, shown to admins as such and
+   * not enforced, so they never change the result.
    */
   public policySimulation(actor: UserRecord, input: JsonRecord): JsonRecord {
     requireAdmin(actor);
@@ -3878,8 +4128,8 @@ export function createServices(store: StateStore, env: AppEnv): ServiceBundle {
   const auditLog = new AuditLogService(store);
   const users = new UserService(store, env, auditLog, hub);
   const teams = new TeamService(store);
-  const channels = new ChannelService(store, hub);
   const supervision = new SupervisionService(store, auditLog);
+  const channels = new ChannelService(store, hub, supervision);
   const sessions = new SessionService(store, env, auditLog, hub);
   const auth = new AuthService(users, sessions, auditLog);
   const invites = new InviteService(store, env, teams, channels, auditLog, hub);
@@ -3930,6 +4180,11 @@ export async function bootstrap(services: ServiceBundle): Promise<void> {
   const channels = await services.channels.ensureDefaultChannels(team.id, admin.id);
   for (const channel of channels) {
     await services.channels.addUserToChannel(channel.id, admin.id, 'channel_admin');
+  }
+  const duplicates = services.channels.duplicateNameChannelIds();
+  if (duplicates.length > 0) {
+    // Earlier releases let two channels of a team share a name. They keep working by ID.
+    process.stdout.write(JSON.stringify({ level: 'warn', message: 'channels_share_a_name', channel_ids: duplicates.slice(0, 50), count: duplicates.length }) + '\n');
   }
   await services.bots.ensureHermesBot();
   await services.files.repairImageDimensions();

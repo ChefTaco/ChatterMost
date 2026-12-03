@@ -6,13 +6,12 @@ import type { Duplex } from 'node:stream';
 import { serve } from '@hono/node-server';
 import type { ServerType } from '@hono/node-server';
 import { WebSocketServer, type RawData } from 'ws';
-import { resolveClientAddress } from '@hivemagnus/hive-common/rate-limit';
 import { createServer } from 'node:https';
 
 import { createServerApp } from './app.js';
 import { loadEnv } from './env.js';
 import { listenerTls } from './listener.js';
-import { parseTrustedProxies, WEBSOCKET_UPGRADE_SOURCE_LIMIT } from './rate-limit.js';
+import { parseTrustedProxies, upgradeSourceKey, WEBSOCKET_UPGRADE_SOURCE_LIMIT } from './rate-limit.js';
 import { SocketAdmission, SocketMessageBudget } from './socket-limits.js';
 
 const env = loadEnv({ envFile: process.env.CHATTERMOST_ENV_FILE ?? '.env' });
@@ -102,8 +101,9 @@ async function handleUpgradeRequest(request: IncomingMessage, socket: Duplex, he
   }
 
   // Upgrades bypass the HTTP middleware, so they are budgeted here: a handshake rate per
-  // address, then ceilings on open sockets overall, per address, and not yet signed in.
-  const source = resolveClientAddress({ peer: request.socket.remoteAddress, forwardedFor: request.headers['x-forwarded-for'], trusted: trustedProxies }).address;
+  // address, then ceilings on open sockets overall, per address, and not yet signed in. IPv6
+  // clients are counted by /64, like the HTTP budgets.
+  const source = upgradeSourceKey({ peer: request.socket.remoteAddress, forwardedFor: request.headers['x-forwarded-for'] }, trustedProxies);
   if (!(await abuseControl.allow('source', `UPGRADE:/api/v4/websocket:${source}`, WEBSOCKET_UPGRADE_SOURCE_LIMIT))) {
     refuseUpgrade(socket, 429, 'Too Many Requests');
     return;

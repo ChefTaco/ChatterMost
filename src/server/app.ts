@@ -7,11 +7,12 @@ import { mkdir } from 'node:fs/promises';
 import { createRequestContext, getRequestContext, runWithRequestContext } from '@hivemagnus/hive-common/context';
 import { HiveError } from '@hivemagnus/hive-common/errors';
 import { HEALTH_PATHS } from '@hivemagnus/hive-common/health';
-import { registerHealthRoutes, securityHeaders } from '@hivemagnus/hive-common/hono';
+import { getClientAddress, registerHealthRoutes, securityHeaders } from '@hivemagnus/hive-common/hono';
 import { matchesSha256Digest } from '@hivemagnus/hive-common/secrets';
 import { Hono } from 'hono';
 import type { Context, MiddlewareHandler } from 'hono';
 import { bodyLimit as honoBodyLimit } from 'hono/body-limit';
+import { routePath } from 'hono/route';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { parse as parseCookie, serialize as serializeCookie } from 'cookie';
 import { z } from 'zod';
@@ -22,13 +23,14 @@ import { websocketFanout } from './capabilities.js';
 import type { AppEnv } from './env.js';
 import { resolveDataPath } from './env.js';
 import { IncomingWebhookService, OutgoingWebhookService, toIncomingWebhookResponse, toOutgoingWebhookResponse } from './webhooks.js';
-import { bootstrap, createServices, isAdmin, requireAdmin, type AuthContext, type ServiceBundle } from './services.js';
+import { bootstrap, createServices, InvalidCredentialsError, isAdmin, requireAdmin, SERVER_SET_POST_PROPS, type AuthContext, type ServiceBundle } from './services.js';
 import { renderPrometheusMetrics } from './prometheus.js';
 import { UserDataService } from './user-data.js';
 import { PushNotificationService } from './push.js';
 import { JsonStore, PostgresStore, type StateStore } from './store.js';
 import { toMattermostChannel, toMattermostChannelMember, toMattermostCommand, toMattermostFileInfo, toMattermostPost, toMattermostPostList, toMattermostPreference, toMattermostReaction, toMattermostTeam, toMattermostTeamMember, toMattermostUser } from './mappers.js';
-import { AbuseControl, rateLimit } from './rate-limit.js';
+import { AbuseControl, clientAddressKey, rateLimit } from './rate-limit.js';
+import { currentClientAddress, runWithClientAddress } from './request-client.js';
 import { configurePasswordHashing, hashToken, safeEqualText } from './security.js';
 import { HiveAdminAccounts, registerHiveAdminAccountRoutes } from './hive-admin-accounts.js';
 
@@ -43,7 +45,6 @@ export type AppBindings = {
 export type AppVariables = {
   requestId: string;
   env: AppEnv;
-  rateLimitAccount: (account: string) => Promise<void>;
   /** Per-account budget for an expensive action, independent of the caller's address. */
   rateLimitActor: (action: string, actorId: string, limit: number) => Promise<void>;
 };
@@ -187,7 +188,9 @@ const StatusSchema = z.object({
 const ConfigPatchSchema = z.record(z.string(), z.unknown());
 const SupervisionPatchSchema = z.object({
   mode: z.enum(['disabled', 'audit_only', 'pre_moderation', 'post_moderation']).optional(),
-  blockedTerms: z.array(z.string()).optional()
+  blockedTerms: z.array(z.string()).optional(),
+  // Opt-in: with pre-moderation, hold every post by a bot account until a moderator approves it.
+  agentRestrictions: z.object({ hold_all_posts: z.boolean().optional() }).optional()
 });
 const TestCleanupSchema = z.object({
   dry_run: z.boolean().optional().default(true),
@@ -262,7 +265,13 @@ const MattermostImportSchema = z.object({
 
 const processStartedAt = Date.now();
 
-export async function createServerApp(env: AppEnv, options: { storePath?: string | null } = {}): Promise<ServerApp> {
+export type ServerAppOptions = {
+  storePath?: string | null;
+  /** Replaces the wait the sign-in throttle applies, so tests need not sleep. */
+  signInDelay?: (milliseconds: number) => Promise<void>;
+};
+
+export async function createServerApp(env: AppEnv, options: ServerAppOptions = {}): Promise<ServerApp> {
   if (env.AUTHENTICATED_REHEARSAL && (!env.HIVE_REHEARSAL || !env.PREFLIGHT_MODE)) throw new Error('Authenticated rehearsal requires read-only isolation');
   if (!env.PREFLIGHT_MODE) {
     await mkdir(resolveDataPath(env.FILE_STORAGE_PATH), { recursive: true, mode: 0o700 });
@@ -286,6 +295,7 @@ export async function createServerApp(env: AppEnv, options: { storePath?: string
   if (!env.PREFLIGHT_MODE) services.auditLog.publishPendingSoon();
   const abuseControl = new AbuseControl(env);
   if (!env.PREFLIGHT_MODE) await abuseControl.initialize();
+  const signInThrottle = abuseControl.signInThrottle(options.signInDelay === undefined ? {} : { sleep: options.signInDelay });
 
   const app = new Hono<AppHonoEnv>();
   if (env.PREFLIGHT_MODE) {
@@ -316,6 +326,8 @@ export async function createServerApp(env: AppEnv, options: { storePath?: string
     store.incrementMetric('errors');
     return tooManyRequests(c);
   }));
+  // The audit trail records the resolved client address of whatever a request does.
+  app.use('*', auditClientAddress());
   app.use('*', csrfProtection(env));
   app.use('*', requestBodyLimit());
   registerHiveAdminAccountRoutes(app, env, new HiveAdminAccounts(store, env, services.auditLog));
@@ -338,14 +350,15 @@ export async function createServerApp(env: AppEnv, options: { storePath?: string
       return c.json(mattermostError(appError, requestId), appError.statusCode as ContentfulStatusCode);
     }
     // Unexpected errors are not surfaced to clients, but must be observable in
-    // production logs so a 500 can be diagnosed after the fact.
+    // production logs so a 500 can be diagnosed after the fact. The log names the route
+    // pattern, never the request path: a path can carry a secret (an incoming webhook's).
     process.stdout.write(
       JSON.stringify({
         level: 'error',
         message: 'unhandled_request_error',
         request_id: requestId,
         method: c.req.method,
-        path: new URL(c.req.url).pathname,
+        path: routePath(c, -1) || '*',
         error: error instanceof Error ? error.message : 'Unknown error',
         stack: error instanceof Error ? error.stack : undefined
       }) + '\n'
@@ -522,8 +535,18 @@ export async function createServerApp(env: AppEnv, options: { storePath?: string
   });
   app.post('/api/v4/users/login', async (c) => {
     const body = await readJson(c, LoginSchema);
-    await c.get('rateLimitAccount')(body.login_id);
-    const result = await services.auth.login(body.login_id, body.password, body.device_id);
+    // Refused only for this client address's own failures; failures from elsewhere add a bounded
+    // wait and never turn a correct password away.
+    const attempt = await signInThrottle.begin(services.auth.accountKey(body.login_id), clientKey(c));
+    let result: Awaited<ReturnType<ServiceBundle['auth']['login']>>;
+    try {
+      result = await services.auth.login(body.login_id, body.password, body.device_id);
+    } catch (error) {
+      if (error instanceof InvalidCredentialsError) await attempt.failed();
+      else await attempt.abandoned();
+      throw error;
+    }
+    await attempt.succeeded();
     const secure = env.NODE_ENV === 'production' || env.SERVER_URL.startsWith('https:');
     c.header('Token', result.token);
     c.header(
@@ -1581,7 +1604,7 @@ export async function createServerApp(env: AppEnv, options: { storePath?: string
   });
   app.get('/admin/users/:id/export', async (c) => {
     const auth = await requireAuth(c, services);
-    const data = await userData.export(auth.user, c.req.param('id'), null);
+    const data = await userData.export(auth.user, c.req.param('id'), currentClientAddress() ?? null);
     return c.json(data, 200, { 'Content-Disposition': contentDisposition('attachment', `user-${c.req.param('id')}-export.json`), 'Cache-Control': 'no-store' });
   });
   app.get('/admin/users/:id/export/files/:file_id', async (c) => {
@@ -1600,7 +1623,7 @@ export async function createServerApp(env: AppEnv, options: { storePath?: string
   app.post('/admin/users/:id/erase', async (c) => {
     const auth = await requireAuth(c, services);
     const body = await readJson(c, z.object({ dry_run: z.boolean().optional().default(true), confirm: z.string().max(128).optional().default('') }));
-    const report = await userData.erase(auth.user, c.req.param('id'), { confirm: body.confirm, dryRun: body.dry_run, ip: null });
+    const report = await userData.erase(auth.user, c.req.param('id'), { confirm: body.confirm, dryRun: body.dry_run, ip: currentClientAddress() ?? null });
     return c.json({ status: 'OK', dry_run: body.dry_run, ...report });
   });
   app.post('/admin/users/:id/revoke-sessions', async (c) => {
@@ -1776,6 +1799,9 @@ export async function createServerApp(env: AppEnv, options: { storePath?: string
     }
     if (body.blockedTerms !== undefined) {
       patch.blockedTerms = body.blockedTerms;
+    }
+    if (body.agentRestrictions?.hold_all_posts !== undefined) {
+      patch.agentRestrictions = { ...services.supervision.getPolicy().agentRestrictions, hold_all_posts: body.agentRestrictions.hold_all_posts };
     }
     return c.json(await services.supervision.updatePolicy(patch, auth.user));
   });
@@ -1971,7 +1997,7 @@ export async function createServerApp(env: AppEnv, options: { storePath?: string
 /** Only the webhook route may set these. A client must not make its post look like a webhook's. */
 /** Post prop holding a bot post's execution context; only the server sets it. */
 const EXECUTION_PROP = 'hive_execution';
-const WEBHOOK_IDENTITY_PROPS = ['from_webhook', 'webhook_id', 'webhook_label', 'webhook_owner_id', 'webhook_owner_username', 'override_username', EXECUTION_PROP];
+const WEBHOOK_IDENTITY_PROPS = [...SERVER_SET_POST_PROPS, 'override_username'];
 
 /**
  * Records the suite execution context (from a valid `x-hive-execution` header) on a post by a bot
@@ -2275,6 +2301,19 @@ function requiredParam(c: Context<AppHonoEnv>, name: string): string {
   return value;
 }
 
+/** Makes the resolved client address available to audit entries written while the request runs. */
+function auditClientAddress(): MiddlewareHandler<AppHonoEnv> {
+  return async (c, next) => {
+    const address = getClientAddress(c)?.address;
+    await (address === undefined || address === 'unknown' ? next() : runWithClientAddress(address, next));
+  };
+}
+
+/** The request's client as a budget key: the address after trusted-proxy resolution, IPv6 by /64. */
+function clientKey(c: Context<AppHonoEnv>): string {
+  return clientAddressKey(getClientAddress(c)?.address ?? 'unknown');
+}
+
 async function requireAuth(c: Context<AppHonoEnv>, services: ServiceBundle): Promise<AuthContext> {
   const auth = await authenticateRequest(c, services);
   if (auth === null) {
@@ -2434,7 +2473,7 @@ async function cleanupTestArtifacts(store: StateStore, actorUserId: string, inpu
       actorUserId,
       action: 'admin.test_artifacts.cleanup',
       targetId: null,
-      ip: null,
+      ip: currentClientAddress() ?? null,
       metadata: {
         username_prefix: input.username_prefix,
         channel_name_prefix: input.channel_name_prefix,
