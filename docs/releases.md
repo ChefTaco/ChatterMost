@@ -36,6 +36,17 @@ Hermes instructions live in the [client guide](clients.md),
   text that an author had edited out stayed readable. Other members now get `403`, as
   the upstream server answers for a post that is not the caller's own; the author and
   system admins read it as before.
+- **Security: default channels are found by a stored mark, and channel names are unique
+  per team.** New accounts, invites and bots joined every active channel named
+  `town-square` or `off-topic`, and nothing stopped a second channel from taking one of
+  those names, so a member who created a private `off-topic` had newcomers and bots
+  added to it. The installation's own Town Square and Off-Topic are now marked and
+  found by that mark and their public type. Creating a public or private channel whose
+  name (ignoring case) is `town-square`, `off-topic` or the name of another active
+  channel in the team is refused with `400` and Mattermost's
+  `store.sql_channel.save_channel.exists.app_error`; an archived channel frees its name.
+  A lookup by name returns the active channel, preferring the default. See the upgrade
+  notes for existing duplicates.
 - **Security: stored preferences are capped at 1 MiB per account.** An account could
   store about 40 MB of preferences (2,000 entries of 20,000 characters), all held in
   the shared runtime state. A write that would take an account's preferences (category,
@@ -61,6 +72,15 @@ Hermes instructions live in the [client guide](clients.md),
   No setting needs to change. A client that retries a wrong password in a loop is
   refused after 20 failures for up to 15 minutes instead of one minute, and a sign-in
   for an account under a guessing attack may take up to 5 seconds longer.
+- **Channels that already share a name keep working.** At its first start this release
+  marks, for each default name, the oldest public channel with that name in the default
+  team (the one the installation created). No channel is renamed, merged or removed, and
+  channels that share a name stay reachable by ID. When any exist, startup logs
+  `channels_share_a_name` with their IDs (no names). Review those channels: a private
+  channel named `off-topic` or `town-square` may hold members who were added to it
+  automatically by an earlier release, and invites created before the upgrade still list
+  the channels they were created with. Clients that create channels must now pick a name
+  that is free in the team; the built-in UI shows the error and keeps the form.
 - With `ENABLE_DISTRIBUTED_RATE_LIMIT=true` the sign-in counters live in Redis under
   `chattermost:sign-in:*` keys (digests only). Counters of the previous scheme expire on
   their own within a minute.

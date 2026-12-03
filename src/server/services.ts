@@ -340,6 +340,13 @@ export class PrivacySettingsService {
 }
 
 const CHANNEL_WIDE_MENTIONS = new Set(['channel', 'all', 'here']);
+/** The channels a new installation creates for everyone. */
+const DEFAULT_CHANNELS = [
+  { name: 'town-square', displayName: 'Town Square' },
+  { name: 'off-topic', displayName: 'Off-Topic' }
+] as const;
+/** Names only the installation itself may give a channel. */
+const RESERVED_CHANNEL_NAMES: ReadonlySet<string> = new Set(DEFAULT_CHANNELS.map((channel) => channel.name));
 /** Advertised in the client config: members' msg_count and mention_count follow published posts. */
 const CHANNEL_READ_STATE = 'mentions-v1';
 
@@ -1338,30 +1345,47 @@ export class ChannelService {
     this.searchIndex = new ChannelSearchIndex(() => this.store.read((state) => state.channels));
   }
 
+  /**
+   * The channels every new account and bot joins: the public channels this installation marked
+   * as its defaults. A channel that merely carries a default's name is not one.
+   */
   public defaultChannelIds(): string[] {
     return this.store.read((state) => {
       const activeTeamIds = new Set(state.teams.filter((team) => team.deleteAt === 0).map((team) => team.id));
       return state.channels
-        .filter(
-          (channel) =>
-            channel.deleteAt === 0 &&
-            activeTeamIds.has(channel.teamId) &&
-            ['town-square', 'off-topic'].includes(channel.name)
-        )
+        .filter((channel) => channel.defaultChannel === true && channel.type === 'O' && channel.deleteAt === 0 && activeTeamIds.has(channel.teamId))
         .map((channel) => channel.id);
     });
   }
 
+  /**
+   * Creates the default channels of a new installation and marks them. An installation from an
+   * earlier release has none marked yet: for each default name its oldest public channel in the
+   * default team is the one the installation created, so that one is marked (archived or not;
+   * an archived default is not recreated). Later channels that reuse the name are left alone.
+   */
   public async ensureDefaultChannels(teamId: string, creatorId: string): Promise<ChannelRecord[]> {
     const channels: ChannelRecord[] = [];
-    for (const channel of [
-      { name: 'town-square', displayName: 'Town Square' },
-      { name: 'off-topic', displayName: 'Off-Topic' }
-    ]) {
-      const existing = this.store.read((state) => state.channels.find((candidate) => candidate.name === channel.name) ?? null);
-      if (existing !== null) {
-        channels.push(existing);
+    for (const channel of DEFAULT_CHANNELS) {
+      const find = (state: Readonly<StoreState>, marked: boolean): ChannelRecord | undefined =>
+        state.channels
+          .filter((candidate) => candidate.teamId === teamId && candidate.type === 'O' && candidate.name === channel.name && (!marked || candidate.defaultChannel === true))
+          .reduce<ChannelRecord | undefined>((oldest, candidate) => (oldest === undefined || candidate.createAt < oldest.createAt ? candidate : oldest), undefined);
+      const marked = this.store.read((state) => find(state, true));
+      if (marked !== undefined) {
+        channels.push(marked);
         continue;
+      }
+      if (this.store.read((state) => find(state, false)) !== undefined) {
+        const adopted = await this.store.write((state) => {
+          const existing = find(state, false);
+          if (existing !== undefined) existing.defaultChannel = true;
+          return existing;
+        });
+        if (adopted !== undefined) {
+          channels.push(adopted);
+          continue;
+        }
       }
       channels.push(
         await this.createChannel({
@@ -1371,11 +1395,25 @@ export class ChannelService {
           name: channel.name,
           displayName: channel.displayName,
           header: '',
-          purpose: ''
+          purpose: '',
+          defaultChannel: true
         })
       );
     }
     return channels;
+  }
+
+  /** Channel IDs of active team channels that share a team and name with another one. */
+  public duplicateNameChannelIds(): string[] {
+    return this.store.read((state) => {
+      const byName = new Map<string, string[]>();
+      for (const channel of state.channels) {
+        if (channel.deleteAt > 0 || (channel.type !== 'O' && channel.type !== 'P')) continue;
+        const key = `${channel.teamId}\u0000${channel.name.toLowerCase()}`;
+        byName.set(key, [...(byName.get(key) ?? []), channel.id]);
+      }
+      return [...byName.values()].filter((ids) => ids.length > 1).flat();
+    });
   }
 
   public getChannel(channelId: string): ChannelRecord {
@@ -1386,9 +1424,14 @@ export class ChannelService {
     return channel;
   }
 
+  /**
+   * The active channel with this name in the team. Names are unique for new channels; where
+   * earlier data holds several, the installation's default wins, then the oldest.
+   */
   public getByName(teamId: string, name: string): ChannelRecord {
-    const channel = this.store.read((state) => state.channels.find((candidate) => candidate.teamId === teamId && candidate.name === name));
-    if (channel === undefined || channel.deleteAt > 0) {
+    const matches = this.store.read((state) => state.channels.filter((candidate) => candidate.teamId === teamId && candidate.name === name && candidate.deleteAt === 0));
+    const channel = matches.find((candidate) => candidate.defaultChannel === true) ?? matches[0];
+    if (channel === undefined) {
       throw notFound('Channel');
     }
     return channel;
@@ -1434,7 +1477,7 @@ export class ChannelService {
     return this.store.read((state) => state.teamMembers.some((member) => member.teamId === teamId && member.userId === userId && member.deleteAt === 0));
   }
 
-  public async createChannel(input: { creatorId: string; teamId: string; type: MattermostChannelType; name: string; displayName: string; header: string; purpose: string; actor?: UserRecord }): Promise<ChannelRecord> {
+  public async createChannel(input: { creatorId: string; teamId: string; type: MattermostChannelType; name: string; displayName: string; header: string; purpose: string; actor?: UserRecord; defaultChannel?: boolean }): Promise<ChannelRecord> {
     const now = nowMs();
     const channel: ChannelRecord = {
       id: createId(),
@@ -1452,8 +1495,14 @@ export class ChannelService {
       extraUpdateAt: 0,
       creatorId: input.creatorId,
       agentPolicy: {},
-      retentionDays: null
+      retentionDays: null,
+      ...(input.defaultChannel === true ? { defaultChannel: true } : {})
     };
+    const teamChannel = input.type === 'O' || input.type === 'P';
+    if (input.actor !== undefined && teamChannel && RESERVED_CHANNEL_NAMES.has(input.name.toLowerCase())) {
+      // The default channels' names stay theirs, even while a default is archived.
+      throw channelNameTaken();
+    }
     if (input.actor !== undefined && (input.type === 'D' || input.type === 'G')) {
       // A caller-named conversation would be found by direct() later and handed to the people it
       // names, with its creator still a member. Only direct() may create these.
@@ -1475,6 +1524,12 @@ export class ChannelService {
           )
         ) {
           throw forbidden('You must be a member of the team to create a channel in it');
+        }
+        // One active channel per name in a team, as upstream: a name identifies a channel in
+        // URLs and lookups. Checked in the same write, so two requests cannot both pass.
+        const name = input.name.toLowerCase();
+        if (state.channels.some((candidate) => candidate.teamId === input.teamId && candidate.deleteAt === 0 && (candidate.type === 'O' || candidate.type === 'P') && candidate.name.toLowerCase() === name)) {
+          throw channelNameTaken();
         }
       }
       state.channels.push(channel);
@@ -1755,6 +1810,11 @@ export class ChannelService {
       }
     });
   }
+}
+
+/** Mattermost's error for a channel name that is already used in the team; clients recognise its ID. */
+function channelNameTaken(): HttpAppError {
+  return new HttpAppError('store.sql_channel.save_channel.exists.app_error', 'A channel with that name already exists on the same team', 400);
 }
 
 /** Audits a channel retention change in the same write, with the old and new limits. */
@@ -3975,6 +4035,11 @@ export async function bootstrap(services: ServiceBundle): Promise<void> {
   const channels = await services.channels.ensureDefaultChannels(team.id, admin.id);
   for (const channel of channels) {
     await services.channels.addUserToChannel(channel.id, admin.id, 'channel_admin');
+  }
+  const duplicates = services.channels.duplicateNameChannelIds();
+  if (duplicates.length > 0) {
+    // Earlier releases let two channels of a team share a name. They keep working by ID.
+    process.stdout.write(JSON.stringify({ level: 'warn', message: 'channels_share_a_name', channel_ids: duplicates.slice(0, 50), count: duplicates.length }) + '\n');
   }
   await services.bots.ensureHermesBot();
   await services.files.repairImageDimensions();

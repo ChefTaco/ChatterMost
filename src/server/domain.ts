@@ -121,6 +121,11 @@ export type ChannelRecord = {
   creatorId: string;
   agentPolicy: JsonRecord;
   retentionDays: number | null;
+  /**
+   * Set on the channels this installation created for everyone (Town Square, Off-Topic). New
+   * accounts and bots join these by this mark, never by name. Not part of the channel sent to clients.
+   */
+  defaultChannel?: boolean;
 };
 
 export type ChannelMemberRecord = {
