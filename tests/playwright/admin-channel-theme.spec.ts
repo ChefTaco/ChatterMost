@@ -175,6 +175,24 @@ test('admin manages user lifecycle from the Users panel', async ({ page, request
   await expect(row.getByRole('button', { name: 'Deactivate' })).toBeVisible();
 });
 
+test('admin must give the current password to change their own from the Users panel', async ({ page }) => {
+  await loginAsAdmin(page);
+  await enableAdminMode(page);
+  await page.getByRole('button', { name: 'Users' }).click();
+  const row = page.locator('.admin-user-card').filter({ hasText: '@admin you' });
+  await expect(row).toBeVisible();
+
+  await row.getByRole('button', { name: 'Reset password' }).click();
+  await expect(page.getByLabel('Your current password')).toBeVisible();
+  await page.getByLabel('Your current password').fill('not-the-current-password');
+  await page.getByLabel('New password for @admin').fill('NeverAppliedPassword123!');
+  await page.getByRole('button', { name: 'Save password' }).click();
+  await expect(page.getByText('Current password is incorrect')).toBeVisible();
+  // The password is unchanged: the shared administrator of this run still signs in.
+  await page.getByRole('button', { name: 'Log out' }).click();
+  await loginAsAdmin(page);
+});
+
 test('admin creates and edits users from the Admin modal', async ({ page }) => {
   const username = `modal-ui-${Date.now()}`;
 

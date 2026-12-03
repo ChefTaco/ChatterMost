@@ -288,3 +288,39 @@ describe('removal from a team', () => {
     expect((await sendJson(server, member.token, '/api/v4/channels/direct', [server.services.users.findByUsername('admin')?.id ?? ''])).status).toBe(200);
   });
 });
+
+describe('password changes', () => {
+  it('needs the current password when a system admin changes their own, on both routes', async () => {
+    const server = await createTestServer();
+    const adminToken = await login(server);
+    const admin = server.services.users.findByUsername('admin');
+    if (admin === null) throw new Error('missing admin');
+    const hashBefore = admin.passwordHash;
+    const attempts: [string, string, Record<string, string>][] = [
+      [`/api/v4/users/${admin.id}/password`, 'PUT', { new_password: 'TakenOverPassword123!' }],
+      [`/api/v4/users/${admin.id}/password`, 'PUT', { new_password: 'TakenOverPassword123!', current_password: 'not-the-current-password' }],
+      [`/admin/users/${admin.id}/reset-password`, 'POST', { new_password: 'TakenOverPassword123!' }],
+      [`/admin/users/${admin.id}/reset-password`, 'POST', { new_password: 'TakenOverPassword123!', current_password: 'not-the-current-password' }]
+    ];
+    for (const [path, method, body] of attempts) {
+      const refused = await sendJson(server, adminToken, path, body, method);
+      expect([path, Object.keys(body).length, refused.status]).toEqual([path, Object.keys(body).length, 401]);
+    }
+    expect(server.services.users.findByUsername('admin')?.passwordHash).toBe(hashBefore);
+
+    expect((await sendJson(server, adminToken, `/admin/users/${admin.id}/reset-password`, { new_password: 'RotatedAdminPassword123!', current_password: 'AdminChangeMe123!' })).status).toBe(200);
+    expect((await sendJson(server, adminToken, `/api/v4/users/${admin.id}/password`, { new_password: 'RotatedAgainPassword123!', current_password: 'RotatedAdminPassword123!' }, 'PUT')).status).toBe(200);
+    const signedIn = await server.app.request('/api/v4/users/login', { method: 'POST', headers: server.baseHeaders, body: JSON.stringify({ login_id: 'admin', password: 'RotatedAgainPassword123!' }) });
+    expect(signedIn.status).toBe(200);
+  }, 30_000);
+
+  it('still lets a system admin reset another account without a current password', async () => {
+    const server = await createTestServer();
+    const adminToken = await login(server);
+    const member = await inviteMember(server, adminToken, 'resetme');
+    expect((await sendJson(server, adminToken, `/admin/users/${member.id}/reset-password`, { new_password: 'ResetByAdminPassword123!' })).status).toBe(200);
+    expect((await sendJson(server, adminToken, `/api/v4/users/${member.id}/password`, { new_password: 'ResetAgainPassword123!' }, 'PUT')).status).toBe(200);
+    const signedIn = await server.app.request('/api/v4/users/login', { method: 'POST', headers: server.baseHeaders, body: JSON.stringify({ login_id: 'resetme', password: 'ResetAgainPassword123!' }) });
+    expect(signedIn.status).toBe(200);
+  }, 30_000);
+});

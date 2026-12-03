@@ -5212,7 +5212,12 @@ function renderAdminPublicChannels() {
 
 function renderResetPasswordForm(user) {
   const draft = state.resetPasswordDrafts[user.id] || '';
+  // Changing your own password needs the current one; resetting someone else's does not.
+  const own = user.id === state.me.id;
   const form = el('form', { class: 'inline-edit reset-password-form' }, [
+    own ? el('label', { text: 'Your current password' }, [
+      el('input', { name: 'current_password', type: 'password', autocomplete: 'current-password', required: true })
+    ]) : null,
     el('label', { text: 'New password for @' + user.username }, [
       el('input', {
         name: 'new_password',
@@ -5230,11 +5235,12 @@ function renderResetPasswordForm(user) {
       el('button', { type: 'submit', text: 'Save password' }),
       el('button', { class: 'ghost', type: 'button', text: 'Cancel', onclick: () => { state.resetUserId = ''; delete state.resetPasswordDrafts[user.id]; renderApp(); } })
     ])
-  ]);
+  ].filter(Boolean));
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    const password = String(new FormData(form).get('new_password') || state.resetPasswordDrafts[user.id] || '');
-    await adminResetPassword(user, password);
+    const data = new FormData(form);
+    const password = String(data.get('new_password') || state.resetPasswordDrafts[user.id] || '');
+    await adminResetPassword(user, password, own ? String(data.get('current_password') || '') : undefined);
   });
   return form;
 }
@@ -5262,10 +5268,11 @@ async function adminUserAction(user, action) {
   }
 }
 
-async function adminResetPassword(user, password) {
+async function adminResetPassword(user, password, currentPassword) {
   clearPanelFeedback('admin');
   try {
-    await api('/admin/users/' + user.id + '/reset-password', { method: 'POST', body: { new_password: password } });
+    const body = currentPassword === undefined ? { new_password: password } : { new_password: password, current_password: currentPassword };
+    await api('/admin/users/' + user.id + '/reset-password', { method: 'POST', body });
     state.resetUserId = '';
     delete state.resetPasswordDrafts[user.id];
     setPanelFeedback('admin', 'success', 'Password reset for @' + user.username + '.');

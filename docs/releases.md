@@ -67,6 +67,14 @@ Hermes instructions live in the [client guide](clients.md),
   team's channel memberships now go; direct and group conversations are unaffected.
   Members removed by an earlier release keep such leftover rows until they are added to
   and removed from the team again.
+- **Security: a system admin needs the current password to change their own.**
+  `PUT /api/v4/users/{user_id}/password` and `POST /admin/users/{id}/reset-password`
+  let a system admin replace their own password with only a session, so a stolen
+  admin session could take the account over. Both now answer `401` unless
+  `current_password` is correct when the target is the caller's own account, as they
+  already did for other members. An admin resetting another account is unchanged. The
+  Users panel asks for "Your current password" on the admin's own row. See the upgrade
+  notes.
 - **Security: stored preferences are capped at 1 MiB per account.** An account could
   store about 40 MB of preferences (2,000 entries of 20,000 characters), all held in
   the shared runtime state. A write that would take an account's preferences (category,
@@ -107,6 +115,12 @@ Hermes instructions live in the [client guide](clients.md),
   in the log after the upgrade; if it is there, set `HERMES_BOT_USERNAME` to a free name
   and restart, or create the bot in the admin UI and give Hermes its token. An
   installation whose bot account was created by the server is unaffected.
+- **Administrators who do not know their own native password.** An administrator
+  account provisioned by the suite gets a random native password that nobody knows, and
+  could until now set one from a signed-in session. After the upgrade such an
+  administrator asks another system admin (for example the configured `ADMIN_USERNAME`
+  account) to reset it. Scripts and other admin clients that change the calling admin's
+  own password must send `current_password`.
 - With `ENABLE_DISTRIBUTED_RATE_LIMIT=true` the sign-in counters live in Redis under
   `chattermost:sign-in:*` keys (digests only). Counters of the previous scheme expire on
   their own within a minute.
