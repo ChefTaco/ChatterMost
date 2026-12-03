@@ -29,13 +29,12 @@ Hermes instructions live in the [client guide](clients.md),
   three recent failures for an account, its password checks are spaced by a wait that
   doubles from 0.25 to at most 5 seconds, so the owner signs in after a short wait.
   Guessing is slower than before: one address gets 20 guesses per account per 15
-  minutes (20 a minute before), and guesses for one account from many addresses queue
-  behind that spacing. See the upgrade notes.
+  minutes (20 a minute before), and guesses for one account from many addresses are
+  each held back by that spacing, by up to 5 seconds. See the upgrade notes.
 - **Security: a post's edit history is for its author and system admins.**
   `GET /api/v4/posts/{post_id}/edit_history` answered any member of the channel, so
-  text that an author had edited out stayed readable. Other members now get `403`, as
-  the upstream server answers for a post that is not the caller's own; the author and
-  system admins read it as before.
+  text that an author had edited out stayed readable. Other members now get `403`; the
+  author and system admins read it as before.
 - **Security: default channels are found by a stored mark, and channel names are unique
   per team.** New accounts, invites and bots joined every active channel named
   `town-square` or `off-topic`, and nothing stopped a second channel from taking one of
