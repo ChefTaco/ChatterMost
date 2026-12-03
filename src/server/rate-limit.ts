@@ -2,8 +2,10 @@ import { createHash } from 'node:crypto';
 
 import { rateLimit as hiveRateLimit } from '@hivemagnus/hive-common/hono';
 import {
+  addressKey,
   createRateLimiter,
   enforceRateLimit,
+  resolveClientAddress,
   trustedProxies,
   type ClientAddressDecision,
   type RateLimiter,
@@ -80,6 +82,20 @@ export function parseTrustedProxies(configuration: string): TrustedProxies {
  * per key per window, counted by one atomic script. Keys hold a digest, never the raw key.
  * Throws when Redis does; the caller decides the fallback.
  */
+/**
+ * The budget key for a client address. An IPv4 address is its own key. IPv6 clients are grouped
+ * by /64, because one host usually holds a whole /64 and would otherwise get a fresh budget for
+ * every address it picks.
+ */
+export function clientAddressKey(address: string): string {
+  return addressKey(address);
+}
+
+/** The budget key of the client behind a WebSocket upgrade, which bypasses the HTTP middleware. */
+export function upgradeSourceKey(request: { peer: string | null | undefined; forwardedFor: string | readonly string[] | null | undefined }, trusted: TrustedProxies): string {
+  return clientAddressKey(resolveClientAddress({ peer: request.peer, forwardedFor: request.forwardedFor, trusted }).address);
+}
+
 export function createRedisRateLimitStore(options: { client: RedisEval; kind: CounterKind; limit: number; windowMs?: number }): RateLimitStore {
   const windowMs = options.windowMs ?? WINDOW_MS;
   return {
@@ -221,7 +237,7 @@ export class AbuseControl {
 export type RateLimitRespond = (c: Context<AppHonoEnv>, refusal: RateLimitRefusal) => Response | Promise<Response>;
 
 /**
- * The per-request budget: one per method, route and client address (the stricter sign-in budget
+ * The per-request budget: one per method, route and client address (IPv6 clients by /64; the stricter sign-in budget
  * on credential routes, 240 a minute elsewhere), then the per-account helpers routes call.
  * A refused request is answered by `respond` in Mattermost's shape; the per-account helpers throw
  * HiveCommon's `rate_limited` error, which the app answers the same way.
@@ -237,7 +253,7 @@ export function rateLimit(env: AppEnv, abuseControl: AbuseControl, respond: Rate
       trustedProxies: proxies,
       key: (c, client) => {
         abuseControl.recordProxyDecision(client.decision);
-        return `${c.req.method}:${scopeOf(c)}:${client.address}`;
+        return `${c.req.method}:${scopeOf(c)}:${clientAddressKey(client.address)}`;
       },
       respond: (c, refusal) => respond(c as Context<AppHonoEnv>, refusal)
     }),

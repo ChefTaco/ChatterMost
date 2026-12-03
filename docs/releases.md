@@ -15,6 +15,15 @@ publish a new version only for an intentional distribution change. Client and
 Hermes instructions live in the [client guide](clients.md),
 [Hermes guide](hermes-compatibility.md) and [agent runbook](../AGENTS.md#installation-runbook-for-agents).
 
+## Unreleased
+
+- **Security: IPv6 clients are budgeted by /64.** The per-address request budgets, the
+  WebSocket handshake budget and the per-address open-socket ceiling
+  (`WEBSOCKET_MAX_CONNECTIONS_PER_SOURCE`) keyed on the full IPv6 address, so a host
+  holding a /64 got a fresh budget for every address it used. They now key on the /64
+  network; IPv4 clients are unchanged. Several IPv6 clients in one /64 (one household or
+  one host's containers) now share those budgets.
+
 ## Changes in 0.12.3
 
 Released 2026-12-02. A rebuild patch release of 0.12.2 with no behaviour, data, schema
