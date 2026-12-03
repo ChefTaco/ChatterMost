@@ -38,6 +38,7 @@ import type { AppEnv } from './env.js';
 import { resolveDataPath } from './env.js';
 import { toMattermostFileInfo, toMattermostPost, toMattermostReaction } from './mappers.js';
 import { dummyPasswordHash, hashPassword, hashSessionToken, hashToken, passwordNeedsRehash, sanitizeFilename, createSecretToken, verifyPassword } from './security.js';
+import { currentClientAddress } from './request-client.js';
 import type { StateStore } from './store.js';
 
 export type AuthContext = {
@@ -189,7 +190,8 @@ export class AuditLogService {
       actorUserId: input.actorUserId ?? null,
       action: input.action,
       targetId: input.targetId ?? null,
-      ip: input.ip ?? null,
+      // Captured now: the event is published later, possibly while another request is handled.
+      ip: input.ip === undefined ? currentClientAddress() ?? null : input.ip,
       metadata: input.metadata ?? {}
     };
     state.auditOutbox.unshift(event);
@@ -257,6 +259,10 @@ export class AuditLogService {
   }
 }
 
+/**
+ * Appends an audit entry. Without an explicit `ip` it records the client address of the request
+ * being handled (none for startup and scheduled work); pass `null` to record none.
+ */
 export function appendAuditLog(
   state: StoreState,
   input: { actorUserId?: string | null; action: string; targetId?: string | null; ip?: string | null; metadata?: JsonRecord },
@@ -270,7 +276,7 @@ export function appendAuditLog(
     actorUserId: input.actorUserId ?? null,
     action: input.action,
     targetId: input.targetId ?? null,
-    ip: input.ip ?? null,
+    ip: input.ip === undefined ? currentClientAddress() ?? null : input.ip,
     metadata: input.metadata ?? {}
   };
   state.auditLogs.unshift(entry);
@@ -993,7 +999,9 @@ export class AuthService {
       await verifyPassword(password, dummyHash);
       await this.auditLog.record({
         action: 'login.failure',
-        metadata: { reason: 'not_found_or_disabled', login_id: loginId }
+        // The name that was tried is not recorded: it is the caller's text, and people type
+        // passwords into the wrong field.
+        metadata: { reason: 'not_found_or_disabled' }
       });
       throw new InvalidCredentialsError();
     }

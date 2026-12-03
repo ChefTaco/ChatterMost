@@ -373,3 +373,47 @@ describe('stored controls', () => {
     expect(webClient).toContain('ChatterMost stores them and does not enforce them');
   });
 });
+
+describe('audit trail', () => {
+  const from = (remoteAddress: string): { incoming: { socket: { remoteAddress: string } } } => ({ incoming: { socket: { remoteAddress } } });
+
+  it('records the client address of the request and not the name a failed sign-in tried', async () => {
+    const server = await createTestServer({ TRUSTED_PROXIES: '127.0.0.1/32' });
+    const tried = 'typed-a-secret-into-the-name-field';
+    const failed = await server.app.request('/api/v4/users/login', { method: 'POST', headers: server.baseHeaders, body: JSON.stringify({ login_id: tried, password: 'incorrect-password' }) }, from('203.0.113.9'));
+    expect(failed.status).toBe(400);
+    const wrongPassword = await server.app.request('/api/v4/users/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.20, 2001:db8:1:2::7' },
+      body: JSON.stringify({ login_id: 'admin', password: 'incorrect-password' })
+    }, from('127.0.0.1'));
+    expect(wrongPassword.status).toBe(400);
+    const signedIn = await server.app.request('/api/v4/users/login', { method: 'POST', headers: server.baseHeaders, body: JSON.stringify({ login_id: 'admin', password: 'AdminChangeMe123!' }) }, from('203.0.113.10'));
+    const token = signedIn.headers.get('Token') ?? '';
+    const channelId = await firstChannelId(server.app, token);
+    expect((await server.app.request('/api/v4/posts', { method: 'POST', headers: bearer(token), body: JSON.stringify({ channel_id: channelId, message: 'hello' }) }, from('203.0.113.11'))).status).toBe(201);
+
+    const entries = server.services.auditLog.list();
+    const failures = entries.filter((entry) => entry.action === 'login.failure');
+    expect(failures.map((entry) => ({ ip: entry.ip, metadata: entry.metadata }))).toEqual([
+      { ip: '2001:db8:1:2::7', metadata: { reason: 'bad_password' } },
+      { ip: '203.0.113.9', metadata: { reason: 'not_found_or_disabled' } }
+    ]);
+    expect(JSON.stringify(entries)).not.toContain(tried);
+    expect(entries.find((entry) => entry.action === 'login.success')?.ip).toBe('203.0.113.10');
+    expect(entries.find((entry) => entry.action === 'post.created')?.ip).toBe('203.0.113.11');
+    // Entries written at startup, outside any request, have no address.
+    expect(entries.find((entry) => entry.action === 'user.created')?.ip).toBeNull();
+  });
+
+  it('keeps the address of the request that queued an audit event, whichever request publishes it', async () => {
+    const server = await createTestServer();
+    const adminToken = await login(server);
+    const created = await server.app.request('/admin/bots', { method: 'POST', headers: bearer(adminToken), body: JSON.stringify({ username: 'auditbot', display_name: 'Audit Bot' }) }, from('203.0.113.30'));
+    expect(created.status).toBe(201);
+    await server.app.request('/api/v4/users/me', { headers: bearer(adminToken) }, from('203.0.113.31'));
+    await server.services.auditLog.publishPending();
+    const provisioned = server.services.auditLog.list().filter((entry) => entry.action === 'bot.provisioned');
+    expect(provisioned.map((entry) => entry.ip)).toEqual(['203.0.113.30']);
+  });
+});

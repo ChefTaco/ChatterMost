@@ -81,6 +81,14 @@ Hermes instructions live in the [client guide](clients.md),
   `PUT /admin/supervision/policy` with `{"agentRestrictions": {"hold_all_posts": true}}`
   holds every post by a bot account until a system admin approves it. Nothing changes
   for agents unless an admin sets it. See the [admin guide](admin-guide.md).
+- **Audit entries record the client address; failed sign-ins no longer record the name
+  that was tried.** The audit record's `ip` field was always empty. Entries written
+  while a request is handled now hold its client address after `TRUSTED_PROXIES`
+  resolution (`GET /api/v4/logs`, and `ipAddress` in the security-events export).
+  `login.failure` entries for unknown accounts stored the submitted `login_id`, which is
+  caller-chosen text and sometimes a password typed into the wrong field; it is no
+  longer stored. Entries written by earlier releases are unchanged. See
+  [privacy](privacy.md#audit-trail).
 - **The File upload switch is enforced; agent registry settings are labelled as notes.**
   Several controls in the admin UI were stored and never read. System → **File upload**
   now does what it says: while it is off, `POST /api/v4/files` answers `501` with

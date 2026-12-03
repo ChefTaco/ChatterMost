@@ -30,6 +30,7 @@ import { PushNotificationService } from './push.js';
 import { JsonStore, PostgresStore, type StateStore } from './store.js';
 import { toMattermostChannel, toMattermostChannelMember, toMattermostCommand, toMattermostFileInfo, toMattermostPost, toMattermostPostList, toMattermostPreference, toMattermostReaction, toMattermostTeam, toMattermostTeamMember, toMattermostUser } from './mappers.js';
 import { AbuseControl, clientAddressKey, rateLimit } from './rate-limit.js';
+import { currentClientAddress, runWithClientAddress } from './request-client.js';
 import { configurePasswordHashing, hashToken, safeEqualText } from './security.js';
 import { HiveAdminAccounts, registerHiveAdminAccountRoutes } from './hive-admin-accounts.js';
 
@@ -325,6 +326,8 @@ export async function createServerApp(env: AppEnv, options: ServerAppOptions = {
     store.incrementMetric('errors');
     return tooManyRequests(c);
   }));
+  // The audit trail records the resolved client address of whatever a request does.
+  app.use('*', auditClientAddress());
   app.use('*', csrfProtection(env));
   app.use('*', requestBodyLimit());
   registerHiveAdminAccountRoutes(app, env, new HiveAdminAccounts(store, env, services.auditLog));
@@ -1603,7 +1606,7 @@ export async function createServerApp(env: AppEnv, options: ServerAppOptions = {
   });
   app.get('/admin/users/:id/export', async (c) => {
     const auth = await requireAuth(c, services);
-    const data = await userData.export(auth.user, c.req.param('id'), null);
+    const data = await userData.export(auth.user, c.req.param('id'), currentClientAddress() ?? null);
     return c.json(data, 200, { 'Content-Disposition': contentDisposition('attachment', `user-${c.req.param('id')}-export.json`), 'Cache-Control': 'no-store' });
   });
   app.get('/admin/users/:id/export/files/:file_id', async (c) => {
@@ -1622,7 +1625,7 @@ export async function createServerApp(env: AppEnv, options: ServerAppOptions = {
   app.post('/admin/users/:id/erase', async (c) => {
     const auth = await requireAuth(c, services);
     const body = await readJson(c, z.object({ dry_run: z.boolean().optional().default(true), confirm: z.string().max(128).optional().default('') }));
-    const report = await userData.erase(auth.user, c.req.param('id'), { confirm: body.confirm, dryRun: body.dry_run, ip: null });
+    const report = await userData.erase(auth.user, c.req.param('id'), { confirm: body.confirm, dryRun: body.dry_run, ip: currentClientAddress() ?? null });
     return c.json({ status: 'OK', dry_run: body.dry_run, ...report });
   });
   app.post('/admin/users/:id/revoke-sessions', async (c) => {
@@ -2300,6 +2303,14 @@ function requiredParam(c: Context<AppHonoEnv>, name: string): string {
   return value;
 }
 
+/** Makes the resolved client address available to audit entries written while the request runs. */
+function auditClientAddress(): MiddlewareHandler<AppHonoEnv> {
+  return async (c, next) => {
+    const address = getClientAddress(c)?.address;
+    await (address === undefined || address === 'unknown' ? next() : runWithClientAddress(address, next));
+  };
+}
+
 /** The request's client as a budget key: the address after trusted-proxy resolution, IPv6 by /64. */
 function clientKey(c: Context<AppHonoEnv>): string {
   return clientAddressKey(getClientAddress(c)?.address ?? 'unknown');
@@ -2464,7 +2475,7 @@ async function cleanupTestArtifacts(store: StateStore, actorUserId: string, inpu
       actorUserId,
       action: 'admin.test_artifacts.cleanup',
       targetId: null,
-      ip: null,
+      ip: currentClientAddress() ?? null,
       metadata: {
         username_prefix: input.username_prefix,
         channel_name_prefix: input.channel_name_prefix,
