@@ -67,6 +67,20 @@ Hermes instructions live in the [client guide](clients.md),
   team's channel memberships now go; direct and group conversations are unaffected.
   Members removed by an earlier release keep such leftover rows until they are added to
   and removed from the team again.
+- **Security: supervision screens props, file names and channel text, and sees through
+  invisible characters.** Blocked terms were matched against the message text only, as
+  typed. A term in a post's props (for example `props.attachments[].text`), in an
+  attached file's name, in a channel header or purpose, or broken up with zero-width
+  characters or written in full-width letters passed. Screening now covers the message,
+  the string values of the props a client sent and the attached file names, on new posts
+  and edits, compared after NFKC normalisation and without invisible format characters.
+  While pre- or post-moderation is on, a channel name, header or purpose with a blocked
+  term is refused with `400`. Modes, stored terms and the audit-only default are
+  unchanged; an empty stored term still matches everything.
+- **New, off by default: hold every bot post for approval.** With pre-moderation on,
+  `PUT /admin/supervision/policy` with `{"agentRestrictions": {"hold_all_posts": true}}`
+  holds every post by a bot account until a system admin approves it. Nothing changes
+  for agents unless an admin sets it. See the [admin guide](admin-guide.md).
 - **The File upload switch is enforced; agent registry settings are labelled as notes.**
   Several controls in the admin UI were stored and never read. System → **File upload**
   now does what it says: while it is off, `POST /api/v4/files` answers `501` with
@@ -125,6 +139,10 @@ Hermes instructions live in the [client guide](clients.md),
   in the log after the upgrade; if it is there, set `HERMES_BOT_USERNAME` to a free name
   and restart, or create the bot in the admin UI and give Hermes its token. An
   installation whose bot account was created by the server is unaffected.
+- **Supervision holds more than before when pre- or post-moderation is on.** Posts whose
+  props or attachment names contain a blocked term, or that hide one behind invisible or
+  full-width characters, are now held, and members can no longer put a blocked term in a
+  channel header or purpose. Installations in the default audit-only mode see no change.
 - **Check System → File upload before upgrading.** If it was ever switched off, uploads
   kept working until now and stop with this release. Switch it on to keep them.
 - **Administrators who do not know their own native password.** An administrator

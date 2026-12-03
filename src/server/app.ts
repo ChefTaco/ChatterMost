@@ -23,7 +23,7 @@ import { websocketFanout } from './capabilities.js';
 import type { AppEnv } from './env.js';
 import { resolveDataPath } from './env.js';
 import { IncomingWebhookService, OutgoingWebhookService, toIncomingWebhookResponse, toOutgoingWebhookResponse } from './webhooks.js';
-import { bootstrap, createServices, InvalidCredentialsError, isAdmin, requireAdmin, type AuthContext, type ServiceBundle } from './services.js';
+import { bootstrap, createServices, InvalidCredentialsError, isAdmin, requireAdmin, SERVER_SET_POST_PROPS, type AuthContext, type ServiceBundle } from './services.js';
 import { renderPrometheusMetrics } from './prometheus.js';
 import { UserDataService } from './user-data.js';
 import { PushNotificationService } from './push.js';
@@ -187,7 +187,9 @@ const StatusSchema = z.object({
 const ConfigPatchSchema = z.record(z.string(), z.unknown());
 const SupervisionPatchSchema = z.object({
   mode: z.enum(['disabled', 'audit_only', 'pre_moderation', 'post_moderation']).optional(),
-  blockedTerms: z.array(z.string()).optional()
+  blockedTerms: z.array(z.string()).optional(),
+  // Opt-in: with pre-moderation, hold every post by a bot account until a moderator approves it.
+  agentRestrictions: z.object({ hold_all_posts: z.boolean().optional() }).optional()
 });
 const TestCleanupSchema = z.object({
   dry_run: z.boolean().optional().default(true),
@@ -1797,6 +1799,9 @@ export async function createServerApp(env: AppEnv, options: ServerAppOptions = {
     if (body.blockedTerms !== undefined) {
       patch.blockedTerms = body.blockedTerms;
     }
+    if (body.agentRestrictions?.hold_all_posts !== undefined) {
+      patch.agentRestrictions = { ...services.supervision.getPolicy().agentRestrictions, hold_all_posts: body.agentRestrictions.hold_all_posts };
+    }
     return c.json(await services.supervision.updatePolicy(patch, auth.user));
   });
   app.post('/admin/supervision/posts/:post_id/:decision', async (c) => {
@@ -1991,7 +1996,7 @@ export async function createServerApp(env: AppEnv, options: ServerAppOptions = {
 /** Only the webhook route may set these. A client must not make its post look like a webhook's. */
 /** Post prop holding a bot post's execution context; only the server sets it. */
 const EXECUTION_PROP = 'hive_execution';
-const WEBHOOK_IDENTITY_PROPS = ['from_webhook', 'webhook_id', 'webhook_label', 'webhook_owner_id', 'webhook_owner_username', 'override_username', EXECUTION_PROP];
+const WEBHOOK_IDENTITY_PROPS = [...SERVER_SET_POST_PROPS, 'override_username'];
 
 /**
  * Records the suite execution context (from a valid `x-hive-execution` header) on a post by a bot

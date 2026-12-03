@@ -1357,9 +1357,20 @@ export class ChannelService {
 
   public constructor(
     private readonly store: StateStore,
-    private readonly hub: WebSocketHub
+    private readonly hub: WebSocketHub,
+    private readonly supervision?: SupervisionService
   ) {
     this.searchIndex = new ChannelSearchIndex(() => this.store.read((state) => state.channels));
+  }
+
+  /**
+   * A channel's name, header and purpose are shown to every member and have no approval step, so
+   * while supervision holds posts a blocked term in them is refused outright.
+   */
+  private assertChannelTextAllowed(texts: readonly (string | undefined)[]): void {
+    if (this.supervision?.blocks(texts.filter((text): text is string => text !== undefined)) === true) {
+      throw badRequest('Channel name, header or purpose contains a term blocked by supervision');
+    }
   }
 
   /**
@@ -1516,6 +1527,7 @@ export class ChannelService {
       ...(input.defaultChannel === true ? { defaultChannel: true } : {})
     };
     const teamChannel = input.type === 'O' || input.type === 'P';
+    if (input.actor !== undefined) this.assertChannelTextAllowed([input.name, input.displayName, input.header, input.purpose]);
     if (input.actor !== undefined && teamChannel && RESERVED_CHANNEL_NAMES.has(input.name.toLowerCase())) {
       // The default channels' names stay theirs, even while a default is archived.
       throw channelNameTaken();
@@ -1582,6 +1594,7 @@ export class ChannelService {
     if (patch.displayName !== undefined) {
       this.requireChannelManager(channelId, actor);
     }
+    this.assertChannelTextAllowed([patch.displayName, patch.header, patch.purpose]);
     const updated = await this.store.write((state) => {
       const channel = state.channels.find((candidate) => candidate.id === channelId);
       if (channel === undefined) {
@@ -2075,7 +2088,7 @@ export class PostService {
         })
       )
     );
-    const lifecycleState = this.supervision.initialLifecycleState(input.message);
+    const lifecycleState = this.supervision.initialLifecycleState({ message: input.message, props: input.props ?? {}, fileNames: attachedFiles.map((file) => file.name), author: input.actor });
     const now = nowMs();
     const postId = createId();
     const post: PostRecord = {
@@ -2202,7 +2215,18 @@ export class PostService {
               }) ?? []
             )
           );
-    const heldState = patch.message === undefined ? 'approved' : this.supervision.initialLifecycleState(patch.message);
+    // An edit is screened with what the post will show afterwards: its new text, its props (which
+    // an edit cannot change) and the names of the files it keeps or gains.
+    const heldState =
+      patch.message === undefined && attachedFiles === null
+        ? 'approved'
+        : this.supervision.initialLifecycleState({
+            message: patch.message ?? existing.message,
+            props: existing.props,
+            fileNames: attachedFiles?.map((file) => file.name) ?? [],
+            // The post's author decides, not whoever edits it (an admin may edit a bot's post).
+            author: { isBot: this.store.read((state) => state.users.find((user) => user.id === existing.userId)?.isBot ?? false) }
+          });
     const updated = await this.store.write((state) => {
       const post = state.posts.find((candidate) => candidate.id === postId);
       if (post === undefined) {
@@ -2219,10 +2243,10 @@ export class PostService {
         post.message = patch.message;
         post.hashtags = extractHashtags(patch.message).join(' ');
         post.metadata = { ...post.metadata, mentions: extractMentions(patch.message) };
-        // An edit is screened like a new post, so approved text cannot be swapped for held text.
-        // An edit never releases a post that is already held: only a moderator does that.
-        if (post.lifecycleState === 'approved' && heldState !== 'approved') post.lifecycleState = heldState;
       }
+      // An edit is screened like a new post, so approved content cannot be swapped for held content.
+      // An edit never releases a post that is already held: only a moderator does that.
+      if (post.lifecycleState === 'approved' && heldState !== 'approved') post.lifecycleState = heldState;
       if (patch.isPinned !== undefined) {
         post.isPinned = patch.isPinned;
       }
@@ -3427,6 +3451,56 @@ export class BotService {
   }
 }
 
+/**
+ * Post props only the server sets (webhook origin and execution attribution). Clients cannot send
+ * them, and supervision does not screen them: they name accounts and labels, not message content.
+ */
+export const SERVER_SET_POST_PROPS: readonly string[] = ['from_webhook', 'webhook_id', 'webhook_label', 'webhook_owner_id', 'webhook_owner_username', 'hive_execution'];
+
+/**
+ * Text as supervision compares it: compatibility-normalised (NFKC, so full-width and ligature
+ * forms equal their plain letters), without invisible format characters and variation selectors
+ * (zero-width spaces and joiners, soft hyphens, direction marks), and lower-cased.
+ */
+export function supervisionText(value: string): string {
+  return value.normalize('NFKC').replace(/[\p{Cf}\u034f\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '').toLowerCase();
+}
+
+/** Normalised blocked terms per stored list, which is replaced (never edited) when the policy changes. */
+const normalisedTerms = new WeakMap<readonly string[], string[]>();
+
+function containsBlockedTerm(terms: readonly string[], texts: readonly string[]): boolean {
+  let needles = normalisedTerms.get(terms);
+  if (needles === undefined) {
+    // A term that is empty as stored matches everything, as it always did. One that only becomes
+    // empty when normalised (invisible characters alone) is ignored rather than matching everything.
+    needles = terms.map((term) => (term === '' ? '' : supervisionText(term) || null)).filter((term): term is string => term !== null);
+    normalisedTerms.set(terms, needles);
+  }
+  if (needles.length === 0) return false;
+  return texts.some((text) => {
+    const haystack = supervisionText(text);
+    return needles.some((needle) => haystack.includes(needle));
+  });
+}
+
+/** The string values in a post's props that a client may display, at any depth (bounded). */
+function screenedPropText(props: JsonRecord): string[] {
+  const found: string[] = [];
+  let visited = 0;
+  const visit = (value: unknown, depth: number): void => {
+    visited += 1;
+    if (visited > 10_000 || depth > 16) return;
+    if (typeof value === 'string') found.push(value);
+    else if (Array.isArray(value)) for (const item of value) visit(item, depth + 1);
+    else if (typeof value === 'object' && value !== null) for (const item of Object.values(value)) visit(item, depth + 1);
+  };
+  for (const [key, value] of Object.entries(props)) {
+    if (!SERVER_SET_POST_PROPS.includes(key)) visit(value, 0);
+  }
+  return found;
+}
+
 export class SupervisionService {
   public constructor(
     private readonly store: StateStore,
@@ -3455,12 +3529,33 @@ export class SupervisionService {
     return updated;
   }
 
-  public initialLifecycleState(message: string): PostRecord['lifecycleState'] {
+  /**
+   * True when supervision would stop this text from being published as it is: a blocked term
+   * occurs in it while the mode holds posts (pre- or post-moderation). Used for text that has no
+   * approval step, such as a channel's name, header and purpose.
+   */
+  public blocks(texts: readonly string[]): boolean {
+    const policy = this.getPolicy();
+    return (policy.mode === 'pre_moderation' || policy.mode === 'post_moderation') && containsBlockedTerm(policy.blockedTerms, texts);
+  }
+
+  /**
+   * The state a new or edited post starts in. Everything a client can show is screened: the
+   * message, the string values of its props (attachments, fields, a display-name override) and the
+   * names of its attached files, after normalisation, so a blocked term cannot be hidden in a
+   * prop or behind invisible characters. With `agentRestrictions.hold_all_posts` set, pre-moderation
+   * also holds every post by a bot account until a moderator approves it (off unless set).
+   */
+  public initialLifecycleState(content: string | { message: string; props?: JsonRecord; fileNames?: readonly string[]; author?: Pick<UserRecord, 'isBot'> }): PostRecord['lifecycleState'] {
+    const input = typeof content === 'string' ? { message: content } : content;
     const policy = this.getPolicy();
     if (policy.mode === 'disabled') {
       return 'approved';
     }
-    const blocked = policy.blockedTerms.some((term) => message.toLowerCase().includes(term.toLowerCase()));
+    if (policy.mode === 'pre_moderation' && input.author?.isBot === true && policy.agentRestrictions.hold_all_posts === true) {
+      return 'submitted';
+    }
+    const blocked = containsBlockedTerm(policy.blockedTerms, [input.message, ...screenedPropText(input.props ?? {}), ...(input.fileNames ?? [])]);
     if (policy.mode === 'pre_moderation' && blocked) {
       return 'submitted';
     }
@@ -4025,8 +4120,8 @@ export function createServices(store: StateStore, env: AppEnv): ServiceBundle {
   const auditLog = new AuditLogService(store);
   const users = new UserService(store, env, auditLog, hub);
   const teams = new TeamService(store);
-  const channels = new ChannelService(store, hub);
   const supervision = new SupervisionService(store, auditLog);
+  const channels = new ChannelService(store, hub, supervision);
   const sessions = new SessionService(store, env, auditLog, hub);
   const auth = new AuthService(users, sessions, auditLog);
   const invites = new InviteService(store, env, teams, channels, auditLog, hub);
