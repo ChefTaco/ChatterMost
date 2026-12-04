@@ -22,6 +22,10 @@ no longer overflow the JavaScript call stack. PostgreSQL assembles the legacy
 rollback mirror at clean shutdown. Configure a positive interval explicitly to
 retain periodic mirroring.
 
+## Changes in 0.13.1
+
+PostgreSQL startup now reads entity history in bounded pages. The rollback mirror is assembled at clean shutdown by default. Set a positive `LEGACY_STATE_MIRROR_SECONDS` to retain periodic mirroring. There is no new database migration.
+
 ## Changes in 0.13.0
 
 Released 2026-12-03. **Read the upgrade notes before upgrading:** sign-in limits change
@@ -692,8 +696,8 @@ database migration was added. Publication does not alter an installed release.
 
 | Artifact | Meaning |
 | --- | --- |
-| `ghcr.io/cheftaco/chattermost:0.13.0` | Multi-architecture application image |
-| `ghcr.io/cheftaco/chattermost-migrator:0.13.0` | Matching one-off migrator |
+| `ghcr.io/cheftaco/chattermost:0.13.1` | Multi-architecture application image |
+| `ghcr.io/cheftaco/chattermost-migrator:0.13.1` | Matching one-off migrator |
 | `VERSION-amd64`, `VERSION-arm64` image tags | Native build outputs; may exist before all release checks finish |
 | `chattermost-VERSION.tar.gz` | Allowlisted bundle: manager, Compose, manifest, installation README, Apache license and notice |
 | `release.json` | Exact app/migrator/infrastructure digests, source revision, schema/lineage, platforms and permitted upgrade sources |
@@ -701,7 +705,7 @@ database migration was added. Publication does not alter an installed release.
 | `scan-*.json`, `lifecycle-proof-*.json` | Filtered vulnerability findings and sanitized native lifecycle evidence |
 
 Install a completed [GitHub release](https://github.com/ChefTaco/ChatterMost/releases),
-not a candidate architecture tag. The latest lifecycle release is 0.13.0;
+not a candidate architecture tag. The latest lifecycle release is 0.13.1;
 0.12.3, 0.12.2, 0.12.0 and 0.9.0, the stepping stone, are its tested upgrade sources. The application has one writer
 and local WebSocket fanout. Both supported Linux architectures execute on native
 CI runners; there is no claim of emulated execution as native proof.
@@ -800,7 +804,7 @@ A successful push is not installation proof. Dispatch the public verification
 workflow for the exact completed release:
 
 ```bash
-gh workflow run verify-public-release.yml --ref main -f version=0.13.0
+gh workflow run verify-public-release.yml --ref main -f version=0.13.1
 ```
 
 Substitute the newly published version. Check both native fresh-install jobs,
