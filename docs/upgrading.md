@@ -83,9 +83,11 @@ Before upgrading, in addition to the [container procedure](#container-upgrade-pr
 After upgrading, verify as usual (`status`, sign-in, retained messages and files,
 a new post and its WebSocket `posted` event). The new release rewrites `default`
 as a mirror of the whole state at every clean shutdown and every
-`LEGACY_STATE_MIRROR_SECONDS` (default 300) while there are writes; leave the
-setting at its default unless the periodic rewrite costs too much on a very large
-installation. Never edit `default` by hand while the application runs.
+`LEGACY_STATE_MIRROR_SECONDS` when configured with a positive interval and writes
+have occurred. The default is 0 (clean shutdown only). PostgreSQL assembles the
+mirror from the runtime rows. Rollback to a version that only reads `default`
+requires a successful mirror, which is subject to PostgreSQL's JSONB value size
+limit. Never edit `default` by hand while the application runs.
 
 **Rollback.** `rollback` drains the application first, which writes the mirror, so
 the earlier release starts on a `default` document that includes everything

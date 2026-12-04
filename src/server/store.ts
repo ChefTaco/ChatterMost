@@ -212,10 +212,12 @@ const RUNTIME_STATE_DDL = 'CREATE TABLE IF NOT EXISTS "RuntimeState" ("key" TEXT
 // before migrations ran (local development) matches the migrated schema.
 const RUNTIME_ENTITY_DDL = [
   'CREATE TABLE IF NOT EXISTS "RuntimeEntity" ("collection" TEXT NOT NULL, "id" TEXT NOT NULL, "ord" DOUBLE PRECISION NOT NULL, "value" JSONB NOT NULL, CONSTRAINT "RuntimeEntity_pkey" PRIMARY KEY ("collection","id"))',
-  'CREATE INDEX IF NOT EXISTS "RuntimeEntity_collection_ord_idx" ON "RuntimeEntity"("collection", "ord")'
+  'CREATE INDEX IF NOT EXISTS "RuntimeEntity_collection_ord_idx" ON "RuntimeEntity"("collection", "ord")',
+  'CREATE INDEX IF NOT EXISTS "RuntimeEntity_collection_ord_id_idx" ON "RuntimeEntity"("collection", "ord", "id")'
 ];
 const MIGRATION_LOCK = 734258420;
 const UPSERT_BATCH = 500;
+const ENTITY_READ_BATCH = 1000;
 const UPSERT_STATE_SQL = 'INSERT INTO "RuntimeState" ("key", "value", "update_at") VALUES ($1, $2::jsonb, $3) ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", "update_at" = EXCLUDED."update_at"';
 
 /** Row keys and order of one entity collection, as stored. */
@@ -265,7 +267,7 @@ export class PostgresStore {
     this.prisma = new PrismaClient({
       datasources: { db: { url: databaseUrl } }
     });
-    this.mirrorSeconds = options.legacyMirrorSeconds ?? 300;
+    this.mirrorSeconds = options.legacyMirrorSeconds ?? 0;
   }
 
   public async initialize(): Promise<void> {
@@ -275,26 +277,35 @@ export class PostgresStore {
     }
     // A migration re-checks the rows under its lock; if another start changed them meanwhile, decide again.
     for (let attempt = 0; ; attempt += 1) {
-      const { legacy, core, marker } = await readLayoutRows(this.prisma);
+      const snapshot = await this.prisma.$transaction(async (tx) => {
+        const { legacy, core, marker } = await readLayoutRows(tx);
+        if (core !== undefined && layoutCurrent(legacy, core, marker)) {
+          return { legacy, state: await this.loadEntityLayout(tx, core.value as Partial<StoreState>), current: true };
+        }
+        if (legacy === undefined) {
+          if (this.readOnly) throw new Error('Read-only preflight requires an existing RuntimeState row');
+          if (core !== undefined) throw new Error('RuntimeState has a core document but no layout marker; preserve the database and inspect it before starting');
+          return { legacy, state: createEmptyState(), current: false };
+        }
+        const [document] = await tx.$queryRawUnsafe<{ value: Partial<StoreState> }[]>(
+          'SELECT "value" FROM "RuntimeState" WHERE "key" = $1', LEGACY_KEY
+        );
+        if (!document) throw new Error('RuntimeState legacy document disappeared during startup');
+        return { legacy, state: hydrateState(document.value), current: false };
+      }, { isolationLevel: 'RepeatableRead', timeout: 600_000, maxWait: 30_000 });
+      const { legacy, state, current } = snapshot;
       if (legacy !== undefined) this.lastLegacyUpdateAt = Math.max(this.lastLegacyUpdateAt, Number(legacy.update_at));
-      if (core !== undefined && layoutCurrent(legacy, core, marker)) {
-        this.state = await this.loadEntityLayout(core.value as Partial<StoreState>);
-        // The rows may be newer than the mirror (a stop without a clean shutdown): rewrite it at the
-        // next mirror or shutdown even if nothing is written in this run.
+      if (current) {
+        this.state = state;
+        // The rows can be newer than the mirror after an interrupted shutdown.
         this.mirrorDirty = !this.readOnly;
         break;
       }
-      if (legacy === undefined) {
-        if (this.readOnly) throw new Error('Read-only preflight requires an existing RuntimeState row');
-        if (core !== undefined) throw new Error('RuntimeState has a core document but no layout marker; preserve the database and inspect it before starting');
-      }
-      if (this.readOnly && legacy !== undefined) {
-        // Not migrated yet, or an earlier release wrote `default` after the last mirror: it is authoritative.
-        this.state = hydrateState(legacy.value as Partial<StoreState>);
-        this.register(this.state);
+      if (this.readOnly) {
+        this.state = state;
+        this.register(state);
         break;
       }
-      const state = legacy === undefined ? createEmptyState() : hydrateState(legacy.value as Partial<StoreState>);
       if (await this.migrate(state, legacy?.update_at ?? null)) {
         this.state = state;
         break;
@@ -303,7 +314,9 @@ export class PostgresStore {
     }
     if (!this.readOnly && this.mirrorSeconds > 0) {
       this.mirrorTimer = setInterval(() => {
-        if (this.mirrorDirty && !this.persistenceHeld) void this.enqueueMirror().catch(() => undefined);
+        if (this.mirrorDirty && !this.persistenceHeld) void this.enqueueMirror().catch(() => {
+          console.warn('Postgres compatibility mirror could not be updated. The next clean stop will retry.');
+        });
       }, this.mirrorSeconds * 1000);
       this.mirrorTimer.unref();
     }
@@ -402,9 +415,20 @@ export class PostgresStore {
   private async mirror(): Promise<void> {
     // Strictly newer than anything stored, so a later write by an earlier release always differs.
     const updateAt = Math.max(nowMs(), this.lastLegacyUpdateAt + 1);
-    const document = JSON.stringify(this.state);
     await this.prisma.$transaction(async (tx) => {
-      await tx.$executeRawUnsafe(UPSERT_STATE_SQL, LEGACY_KEY, document, updateAt);
+      // Assemble the legacy format within Postgres so Node never serializes the full journal.
+      const collections = ENTITY_COLLECTIONS.map((_, i) => `$${i + 4}`).join(', ');
+      await tx.$executeRawUnsafe(`
+        INSERT INTO "RuntimeState" ("key", "value", "update_at")
+        SELECT $1, $2::jsonb || jsonb_object_agg(wanted.name, COALESCE(rows.value, '[]'::jsonb)), $3
+        FROM unnest(ARRAY[${collections}]::text[]) AS wanted(name)
+        LEFT JOIN LATERAL (
+          SELECT jsonb_agg(entity."value" ORDER BY entity."ord", entity."id") AS value
+          FROM "RuntimeEntity" entity WHERE entity."collection" = wanted.name
+        ) rows ON TRUE
+        ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", "update_at" = EXCLUDED."update_at"`,
+        LEGACY_KEY, JSON.stringify(coreDocument(this.state)), updateAt, ...ENTITY_COLLECTIONS
+      );
       await tx.$executeRawUnsafe(
         'UPDATE "RuntimeState" SET "value" = "value" || $2::jsonb, "update_at" = $3 WHERE "key" = $1',
         LAYOUT_KEY, JSON.stringify({ legacyUpdateAt: String(updateAt), mirroredAt: updateAt }), updateAt
@@ -449,25 +473,40 @@ export class PostgresStore {
     return true;
   }
 
-  private async loadEntityLayout(core: Partial<StoreState>): Promise<StoreState> {
-    const rows = await this.prisma.$queryRawUnsafe<EntityRow[]>('SELECT "collection", "id", "ord", "value" FROM "RuntimeEntity" ORDER BY "collection", "ord", "id"');
-    const collections = new Map<EntityCollection, EntityRow[]>(ENTITY_COLLECTIONS.map((collection) => [collection, []]));
-    for (const row of rows) {
-      const list = isEntityCollection(row.collection) ? collections.get(row.collection) : undefined;
-      if (list === undefined) throw new Error(`RuntimeEntity holds an unknown collection ${row.collection}; preserve the database and inspect it before starting`);
-      list.push(row);
-    }
-    const document: Record<string, unknown> = { ...core };
-    for (const [collection, list] of collections) document[collection] = list.map((row) => row.value);
-    const state = hydrateState(document as Partial<StoreState>);
-    for (const [collection, list] of collections) {
-      const index = this.index(collection);
-      // hydrateState may replace elements (audit sequence repair): index the elements the state holds.
-      state[collection].forEach((element, position) => {
-        const row = list[position];
-        if (row === undefined) return;
+  private async loadEntityLayout(client: RawQuerier, core: Partial<StoreState>): Promise<StoreState> {
+    const collections = Object.fromEntries<object[]>(
+      ENTITY_COLLECTIONS.map(collection => [collection, []])
+    ) as Record<EntityCollection, object[]>;
+    let after: EntityRow | undefined;
+    for (;;) {
+      const rows: EntityRow[] = after === undefined
+        ? await client.$queryRawUnsafe<EntityRow[]>(
+          'SELECT "collection", "id", "ord", "value" FROM "RuntimeEntity" ORDER BY "collection", "ord", "id" LIMIT $1', ENTITY_READ_BATCH
+        )
+        : await client.$queryRawUnsafe<EntityRow[]>(
+          'SELECT "collection", "id", "ord", "value" FROM "RuntimeEntity" WHERE ("collection", "ord", "id") > ($1, $2, $3) ORDER BY "collection", "ord", "id" LIMIT $4',
+          after.collection, after.ord, after.id, ENTITY_READ_BATCH
+        );
+      for (const row of rows) {
+        if (!isEntityCollection(row.collection)) throw new Error(`RuntimeEntity holds an unknown collection ${row.collection}; preserve the database and inspect it before starting`);
+        const element = row.value as object;
+        collections[row.collection].push(element);
+        const index = this.index(row.collection);
         index.keyOf.set(element, row.id);
         index.ord.set(row.id, row.ord);
+      }
+      if (rows.length < ENTITY_READ_BATCH) break;
+      after = rows.at(-1);
+    }
+    const document = { ...core, ...collections } as Partial<StoreState>;
+    const state = hydrateState(document);
+    // Hydration can repair older audit records by replacing their objects.
+    if (state.auditLogs !== document.auditLogs) {
+      const index = this.index('auditLogs');
+      state.auditLogs.forEach((record, position) => {
+        const previous = document.auditLogs?.[position];
+        const key = previous && index.keyOf.get(previous);
+        if (key !== undefined) index.keyOf.set(record, key);
       });
     }
     markEntities(state);
@@ -535,7 +574,7 @@ type RawQuerier = { $queryRawUnsafe: <T>(query: string, ...values: unknown[]) =>
 
 async function readLayoutRows(client: RawQuerier): Promise<{ legacy: RuntimeStateRow | undefined; core: RuntimeStateRow | undefined; marker: LayoutMarker | null }> {
   const rows = await client.$queryRawUnsafe<RuntimeStateRow[]>(
-    'SELECT "key", "value", "update_at"::text AS "update_at" FROM "RuntimeState" WHERE "key" IN ($1, $2, $3)', LEGACY_KEY, CORE_KEY, LAYOUT_KEY
+    'SELECT "key", CASE WHEN "key" <> $1 THEN "value" END AS "value", "update_at"::text AS "update_at" FROM "RuntimeState" WHERE "key" IN ($1, $2, $3)', LEGACY_KEY, CORE_KEY, LAYOUT_KEY
   );
   return {
     legacy: rows.find((row) => row.key === LEGACY_KEY),
@@ -724,7 +763,7 @@ function hydrateState(input: Partial<StoreState>): StoreState {
     slashCommands: input.slashCommands ?? empty.slashCommands,
     serverConfig: input.serverConfig ?? empty.serverConfig,
     privacySettings: input.privacySettings ?? empty.privacySettings,
-    auditSequence: Math.max(input.auditSequence ?? 0, 0, ...auditLogs.map((record) => record.exportSequence)),
+    auditSequence: auditLogs.reduce((max, record) => Math.max(max, record.exportSequence), Math.max(input.auditSequence ?? 0, 0)),
     auditLogs,
     auditOutbox: input.auditOutbox ?? empty.auditOutbox,
     botOperationReceipts: input.botOperationReceipts ?? empty.botOperationReceipts,

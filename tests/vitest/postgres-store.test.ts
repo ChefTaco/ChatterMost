@@ -189,6 +189,33 @@ describe('Postgres partial writes', () => {
   });
 });
 
+it.runIf(postgresUrl !== undefined)('restarts with 130,000 audit rows and produces an ordered rollback mirror', async () => {
+  if (postgresUrl === undefined) throw new Error('CHATTERMOST_POSTGRES_TEST_URL is required');
+  await resetRuntimeState(postgresUrl);
+  const initial = new PostgresStore(postgresUrl);
+  await initial.initialize();
+  await initial.close();
+  const prisma = new PrismaClient({ datasources: { db: { url: postgresUrl } } });
+  try {
+    await prisma.$executeRawUnsafe(`INSERT INTO "RuntimeEntity" ("collection", "id", "ord", "value")
+      SELECT 'auditLogs', 'audit-' || n, n, jsonb_build_object(
+        'id', 'audit-' || n, 'exportSequence', n, 'createAt', n, 'actorUserId', NULL,
+        'action', 'fixture', 'targetId', NULL, 'ip', NULL, 'metadata', '{}'::jsonb)
+      FROM generate_series(1, 130000) AS n`);
+    const restarted = new PostgresStore(postgresUrl);
+    try {
+      await restarted.initialize();
+      expect(restarted.read(state => state.auditSequence)).toBe(130_000);
+      expect(restarted.read(state => state.auditLogs.at(-1)?.id)).toBe('audit-130000');
+    } finally { await restarted.close(); }
+    const [mirror] = await prisma.$queryRawUnsafe<{ count: number; first: string; last: string }[]>(`
+      SELECT jsonb_array_length("value"->'auditLogs') AS count,
+        "value"->'auditLogs'->0->>'id' AS first, "value"->'auditLogs'->(-1)->>'id' AS last
+      FROM "RuntimeState" WHERE "key"='default'`);
+    expect(mirror).toEqual({ count: 130_000, first: 'audit-1', last: 'audit-130000' });
+  } finally { await prisma.$disconnect(); }
+}, 60_000);
+
 describe('Postgres layout migration and rollback to the whole-document layout', () => {
   it.runIf(postgresUrl !== undefined)('migrates a whole-document state once, keeps it as a mirror and re-migrates after an earlier release wrote it', async () => {
     if (postgresUrl === undefined) throw new Error('CHATTERMOST_POSTGRES_TEST_URL is required');
