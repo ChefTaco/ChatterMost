@@ -96,8 +96,9 @@ only a reordering such as a sort renumbers a collection.
 **Compatibility with earlier releases.** Releases up to 0.11.0 read and write the
 whole state as the `RuntimeState` document `default`. The store keeps that
 document as a **mirror**: it is rewritten at every clean shutdown (the manager's
-backup, upgrade and rollback all drain the app first) and every
-`LEGACY_STATE_MIRROR_SECONDS` (default 300) while writes happen. A third row,
+backup, upgrade and rollback all drain the app first). Set
+`LEGACY_STATE_MIRROR_SECONDS` to a positive interval to mirror during operation.
+The default is 0 (clean shutdown only). A third row,
 `layout`, records the `update_at` of the `default` document the rows last matched.
 At start:
 

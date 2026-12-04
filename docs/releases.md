@@ -15,6 +15,13 @@ publish a new version only for an intentional distribution change. Client and
 Hermes instructions live in the [client guide](clients.md),
 [Hermes guide](hermes-compatibility.md) and [agent runbook](../AGENTS.md#installation-runbook-for-agents).
 
+## Unreleased
+
+PostgreSQL startup reads entity history in bounded pages. Large audit histories
+no longer overflow the JavaScript call stack. PostgreSQL assembles the legacy
+rollback mirror at clean shutdown. Configure a positive interval explicitly to
+retain periodic mirroring.
+
 ## Changes in 0.13.0
 
 Released 2026-12-03. **Read the upgrade notes before upgrading:** sign-in limits change
