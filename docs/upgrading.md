@@ -24,14 +24,14 @@ Keep credentials, backup paths, diagnostics and recovery evidence private.
 | Compose 0.11.0 | Published Compose 0.13.0 | Upgrade to **0.12.3** first, then to 0.13.0 |
 | Compose 0.3.2 to 0.7.2 | A release after 0.8.0 | Upgrade to the **0.8.0 stepping stone** first, then to the target |
 | Compose 0.8.0 | A release after 0.9.0 | Upgrade to the **0.9.0 stepping stone** first, then to the target |
-| Compose 0.13.0 | Same version | No upgrade required; `start` checks/starts the selected release |
+| Published Compose 0.9.0, 0.12.2, 0.12.3 or 0.13.0 | Published Compose 0.13.1 | Run the verified **0.13.1 manager** with `upgrade 0.13.1` |
+| Compose 0.13.1 | Same version | No upgrade required; `start` checks/starts the selected release |
 | Compose 0.9.0, 0.10.0, 0.11.0, 0.12.0, 0.12.2, 0.12.3 or 0.13.0 | A future release | Only when that published target explicitly lists the installed version in `release.json` → `upgrade_from` and the path has release-test coverage |
 | Compose with a recorded previous release | That previous release | `rollback`, only when generation, lineage and actual schema checks permit it |
 | Native SSH/systemd | Compatible newer native release | Verified backup, then the native staged migration/preflight/activation transaction |
 | Native SSH/systemd or JSON store | Compose | Separate authorized migration; not an ordinary version upgrade or a cross-installation `restore` |
 
-The current published release is **0.13.0**. Its reviewed `upgrade_from` list contains
-**0.9.0**, **0.12.0**, **0.12.2** and **0.12.3**. An installation on 0.11.0 must first upgrade to 0.12.3,
+Release **0.13.1** accepts direct upgrades from **0.9.0**, **0.12.2**, **0.12.3** and **0.13.0**. An installation on 0.12.0 can go through 0.12.2. An installation on 0.11.0 must first upgrade to 0.12.3,
 an installation on 0.10.0 must first upgrade to 0.12.2,
 an installation on 0.8.0 must first upgrade to the 0.9.0 stepping
 stone, an installation on 0.3.2 to 0.7.2 to the 0.8.0 stepping stone and then 0.9.0,
@@ -194,11 +194,11 @@ editing the mounted file alone does not reload the running process.
 2. Review the target's `upgrade_from`, infrastructure image digests and schema
    contract. Verify the current `status`, and take a backup with the new manager.
    Plan a brief interruption: backup drains the app and resumes it afterward if
-   it was running. In this example, both commands use the downloaded 0.13.0 tool:
+   it was running. In this example, both commands use the downloaded 0.13.1 tool:
 
    ```bash
-   ./chattermost-0.13.0/chattermost --directory /srv/chattermost status
-   ./chattermost-0.13.0/chattermost --directory /srv/chattermost backup
+   ./chattermost-0.13.1/chattermost --directory /srv/chattermost status
+   ./chattermost-0.13.1/chattermost --directory /srv/chattermost backup
    ```
 
    Save the printed backup path privately, copy the complete backup off-host and
@@ -209,11 +209,11 @@ editing the mounted file alone does not reload the running process.
 3. Request the exact version:
 
    ```bash
-   ./chattermost-0.13.0/chattermost --directory /srv/chattermost upgrade 0.13.0
+   ./chattermost-0.13.1/chattermost --directory /srv/chattermost upgrade 0.13.1
    /srv/chattermost/chattermost --directory /srv/chattermost status
    ```
 
-   The example assumes the download directory contains `chattermost-0.13.0/`;
+   The example assumes the download directory contains `chattermost-0.13.1/`;
    do not run it from inside that extracted directory with the same relative path.
    After a successful upgrade, the manager is installed at the installation root.
 4. Check public HTTPS ping/client configuration against the selected manifest's
