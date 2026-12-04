@@ -212,8 +212,7 @@ const RUNTIME_STATE_DDL = 'CREATE TABLE IF NOT EXISTS "RuntimeState" ("key" TEXT
 // before migrations ran (local development) matches the migrated schema.
 const RUNTIME_ENTITY_DDL = [
   'CREATE TABLE IF NOT EXISTS "RuntimeEntity" ("collection" TEXT NOT NULL, "id" TEXT NOT NULL, "ord" DOUBLE PRECISION NOT NULL, "value" JSONB NOT NULL, CONSTRAINT "RuntimeEntity_pkey" PRIMARY KEY ("collection","id"))',
-  'CREATE INDEX IF NOT EXISTS "RuntimeEntity_collection_ord_idx" ON "RuntimeEntity"("collection", "ord")',
-  'CREATE INDEX IF NOT EXISTS "RuntimeEntity_collection_ord_id_idx" ON "RuntimeEntity"("collection", "ord", "id")'
+  'CREATE INDEX IF NOT EXISTS "RuntimeEntity_collection_ord_idx" ON "RuntimeEntity"("collection", "ord")'
 ];
 const MIGRATION_LOCK = 734258420;
 const UPSERT_BATCH = 500;

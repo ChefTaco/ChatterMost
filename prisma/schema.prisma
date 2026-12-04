@@ -258,6 +258,7 @@ model RuntimeEntity {
 
   @@id([collection, id])
   @@index([collection, ord])
+  @@index([collection, ord, id])
 }
 
 model FileObject {
