@@ -24,7 +24,7 @@ retain periodic mirroring.
 
 ## Changes in 0.13.1
 
-PostgreSQL startup now reads entity history in bounded pages. The rollback mirror is assembled at clean shutdown by default. Set a positive `RUNTIME_STATE_LEGACY_MIRROR_INTERVAL_MS` to retain periodic mirroring. There is no new database migration.
+PostgreSQL startup now reads entity history in bounded pages. The rollback mirror is assembled at clean shutdown by default. Set a positive `LEGACY_STATE_MIRROR_SECONDS` to retain periodic mirroring. There is no new database migration.
 
 ## Changes in 0.13.0
 
